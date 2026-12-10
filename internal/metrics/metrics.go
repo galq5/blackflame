@@ -71,8 +71,8 @@ func (r *Registry) WriteBase(w io.Writer, version, mode string) {
 
 	fmt.Fprintln(w, "# HELP blackflame_http_requests_total HTTP requests by method and status.")
 	fmt.Fprintln(w, "# TYPE blackflame_http_requests_total counter")
-	keys := make([]string, 0, len(r.httpRequests))
-	for key := range r.httpRequests {
+	keys := make([]string, 0, len(requests))
+	for key := range requests {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)

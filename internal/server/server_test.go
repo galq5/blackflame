@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -100,9 +102,19 @@ func TestHealthAndBasePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer response2.Body.Close()
-	if response2.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 outside base path, got %d", response2.StatusCode)
+	if response2.StatusCode != http.StatusOK {
+		t.Fatalf("health endpoint outside base path should remain available, got %d", response2.StatusCode)
 	}
+
+	responseVersion, err := http.Get(ts.URL + "/api/v1/version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer responseVersion.Body.Close()
+	if responseVersion.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected API outside base path to be rejected, got %d", responseVersion.StatusCode)
+	}
+
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	response3, err := client.Get(ts.URL + "/blackflame")
 	if err != nil {
@@ -604,5 +616,330 @@ func TestHandleStoreErrorMapping(t *testing.T) {
 	}
 	if strings.Contains(recorder.Body.String(), "database is locked") {
 		t.Fatalf("internal error text leaked to the client: %s", recorder.Body.String())
+	}
+
+	recorder = httptest.NewRecorder()
+	srv.handleStoreError(recorder, fmt.Errorf("%w: bad reference", store.ErrInvalidInput))
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid input, got %d", recorder.Code)
+	}
+}
+
+func setupAdminClient(t *testing.T, ts *httptest.Server) (*http.Client, string) {
+	t.Helper()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	response, err := client.Post(ts.URL+"/api/v1/auth/setup", "application/json", bytes.NewBufferString(`{"password":"testpass123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("setup returned %d", response.StatusCode)
+	}
+	var payload struct {
+		CSRF string `json:"csrf"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	return client, payload.CSRF
+}
+
+func TestSetupRejectsCrossSiteAndNonJSON(t *testing.T) {
+	app, cleanup := testApp(t)
+	defer cleanup()
+	server := New(app, "127.0.0.1:0", "", time.Second)
+	ts := httptest.NewServer(server.Handler())
+	defer ts.Close()
+
+	body := `{"password":"attackerpass","pad":"="}`
+	request, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/setup", strings.NewReader(body))
+	request.Header.Set("Content-Type", "text/plain")
+	request.Header.Set("Origin", "https://evil.example")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-site setup should be forbidden, got %d", response.StatusCode)
+	}
+
+	request, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/setup", strings.NewReader(body))
+	request.Header.Set("Content-Type", "text/plain")
+	response, err = http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("text/plain setup should be rejected, got %d", response.StatusCode)
+	}
+
+	response, err = http.Post(ts.URL+"/api/v1/auth/setup", "application/json", strings.NewReader(`{"password":"testpass123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("valid setup returned %d", response.StatusCode)
+	}
+}
+
+func TestPatchPreservesVisibility(t *testing.T) {
+	app, cleanup := testApp(t)
+	defer cleanup()
+	server := New(app, "127.0.0.1:0", "", time.Second)
+	ts := httptest.NewServer(server.Handler())
+	defer ts.Close()
+	client, csrf := setupAdminClient(t, ts)
+
+	do := func(method, path, body string) (int, []byte) {
+		request, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		if csrf != "" {
+			request.Header.Set("X-CSRF-Token", csrf)
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		data, _ := io.ReadAll(response.Body)
+		return response.StatusCode, data
+	}
+
+	status, body := do(http.MethodPost, "/api/v1/boards", `{"slug":"private-board","name":"Private Board","public":false}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create private board returned %d: %s", status, body)
+	}
+	var board struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(body, &board); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := do(http.MethodPatch, "/api/v1/boards/"+strconv.FormatInt(board.ID, 10), `{"name":"Renamed Board"}`); status != http.StatusNoContent {
+		t.Fatalf("partial board patch returned %d: %s", status, body)
+	}
+
+	status, body = do(http.MethodPost, "/api/v1/sections", `{"boardId":1,"name":"Private Section","public":false}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create private section returned %d: %s", status, body)
+	}
+	var section struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(body, &section); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := do(http.MethodPatch, "/api/v1/sections/"+strconv.FormatInt(section.ID, 10), `{"name":"Renamed Section"}`); status != http.StatusNoContent {
+		t.Fatalf("partial section patch returned %d: %s", status, body)
+	}
+
+	status, body = do(http.MethodPost, "/api/v1/items", `{"boardId":1,"sectionId":1,"kind":"app","name":"Private App","url":"https://private.example.com","public":false}`)
+	if status != http.StatusCreated {
+		t.Fatalf("create private item returned %d: %s", status, body)
+	}
+	var item struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(body, &item); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := do(http.MethodPatch, "/api/v1/items/"+strconv.FormatInt(item.ID, 10), `{"name":"Renamed App"}`); status != http.StatusNoContent {
+		t.Fatalf("partial item patch returned %d: %s", status, body)
+	}
+
+	anonymous, err := http.Get(ts.URL + "/api/v1/bootstrap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	anonymousBody, _ := io.ReadAll(anonymous.Body)
+	anonymous.Body.Close()
+	for _, leaked := range []string{"Renamed Board", "Renamed Section", "Renamed App"} {
+		if strings.Contains(string(anonymousBody), leaked) {
+			t.Fatalf("partial PATCH exposed private content %q", leaked)
+		}
+	}
+}
+
+func TestInvalidReferencesReturn400(t *testing.T) {
+	app, cleanup := testApp(t)
+	defer cleanup()
+	server := New(app, "127.0.0.1:0", "", time.Second)
+	ts := httptest.NewServer(server.Handler())
+	defer ts.Close()
+	client, csrf := setupAdminClient(t, ts)
+
+	do := func(method, path, body string) int {
+		request, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("X-CSRF-Token", csrf)
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		return response.StatusCode
+	}
+
+	// Board 2 does not exist yet; section 1 belongs to board 1.
+	if status := do(http.MethodPost, "/api/v1/items", `{"boardId":2,"sectionId":1,"kind":"app","name":"Bad","url":"https://bad.example.com"}`); status != http.StatusBadRequest {
+		t.Fatalf("mismatched item reference returned %d", status)
+	}
+	if status := do(http.MethodPost, "/api/v1/items", `{"boardId":1,"sectionId":99999,"kind":"app","name":"Bad","url":"https://bad.example.com"}`); status != http.StatusBadRequest {
+		t.Fatalf("missing section returned %d", status)
+	}
+	if status := do(http.MethodPost, "/api/v1/sections", `{"boardId":99999,"name":"Orphan"}`); status != http.StatusBadRequest {
+		t.Fatalf("missing board returned %d", status)
+	}
+}
+
+func TestSettingsPatchMergesNestedFields(t *testing.T) {
+	app, cleanup := testApp(t)
+	defer cleanup()
+	server := New(app, "127.0.0.1:0", "", time.Second)
+	ts := httptest.NewServer(server.Handler())
+	defer ts.Close()
+	client, csrf := setupAdminClient(t, ts)
+
+	patch := func(body string) {
+		request, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/settings", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("X-CSRF-Token", csrf)
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusNoContent {
+			t.Fatalf("settings patch returned %d", response.StatusCode)
+		}
+	}
+
+	patch(`{"branding":{"name":"New Name","description":"Keep me","logo":"logo"},"theme":{"variables":{"font":"Example","shadow":"none"}}}`)
+	patch(`{"branding":{"name":"Newer Name"},"theme":{"variables":{"font":"Example 2"}}}`)
+
+	bootstrap, err := client.Get(ts.URL + "/api/v1/bootstrap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bootstrap.Body.Close()
+	var response bootstrapResponse
+	if err := json.NewDecoder(bootstrap.Body).Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Config.Branding.Name != "Newer Name" || response.Config.Branding.Description != "Keep me" || response.Config.Branding.Logo != "logo" {
+		t.Fatalf("partial branding patch replaced sibling fields: %+v", response.Config.Branding)
+	}
+	if response.Config.Theme.Variables["font"] != "Example 2" {
+		t.Fatalf("theme variables were not updated: %+v", response.Config.Theme.Variables)
+	}
+	if _, ok := response.Config.Theme.Variables["shadow"]; ok {
+		t.Fatalf("removed theme variable survived a patch: %+v", response.Config.Theme.Variables)
+	}
+}
+
+func TestCustomCSSSupportsBoardOverrides(t *testing.T) {
+	app, cleanup := testApp(t)
+	defer cleanup()
+	ctx := context.Background()
+	themeJSON, _ := json.Marshal(config.Theme{CustomCSS: ".home-only { color: red; }"})
+	if _, err := app.DB.ExecContext(ctx, `UPDATE boards SET theme_json = ? WHERE id = 1`, string(themeJSON)); err != nil {
+		t.Fatal(err)
+	}
+	privateID, err := store.CreateBoard(ctx, app.DB, "private-css", "Private CSS", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateTheme, _ := json.Marshal(config.Theme{CustomCSS: ".private-only { color: blue; }"})
+	if _, err := app.DB.ExecContext(ctx, `UPDATE boards SET theme_json = ? WHERE id = ?`, string(privateTheme), privateID); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	server := New(app, "127.0.0.1:0", "", time.Second)
+	ts := httptest.NewServer(server.Handler())
+	defer ts.Close()
+
+	response, err := http.Get(ts.URL + "/custom.css?board=home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(response.Body)
+	response.Body.Close()
+	if !strings.Contains(string(body), ".home-only") {
+		t.Fatalf("public board custom CSS missing: %s", body)
+	}
+
+	response, err = http.Get(ts.URL + "/custom.css?board=private-css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(response.Body)
+	response.Body.Close()
+	if strings.Contains(string(body), ".private-only") {
+		t.Fatalf("private board custom CSS leaked to anonymous caller: %s", body)
+	}
+}
+
+func TestMetricsAreNotCached(t *testing.T) {
+	app, cleanup := testApp(t)
+	defer cleanup()
+	server := New(app, "127.0.0.1:0", "", time.Second)
+	ts := httptest.NewServer(server.Handler())
+	defer ts.Close()
+	response, err := http.Get(ts.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("metrics response may be cached: %q", response.Header.Get("Cache-Control"))
+	}
+}
+
+func TestAnonymousSSEReceivesConfigNotifications(t *testing.T) {
+	app, cleanup := testApp(t)
+	defer cleanup()
+	server := New(app, "127.0.0.1:0", "", time.Second)
+	ts := httptest.NewServer(server.Handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Body.Close()
+	reader := bufio.NewReader(stream.Body)
+
+	// Consume the initial status event.
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(line) == "" {
+			break
+		}
+	}
+	app.Events.Publish("config", map[string]any{"loadedAt": time.Now().UTC(), "error": false})
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(line, `"type":"config"`) {
+			return
+		}
 	}
 }

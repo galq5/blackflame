@@ -1,8 +1,10 @@
 package metrics
 
 import (
+	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -28,4 +30,23 @@ func TestIncHTTPBoundsLabelCardinality(t *testing.T) {
 	if !strings.Contains(output, `blackflame_http_requests_total{method="GET",code="200"} 1`) {
 		t.Fatalf("expected GET 200 counter: %s", output)
 	}
+}
+
+func TestConcurrentWriteBaseAndIncHTTP(t *testing.T) {
+	registry := New()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 2000; i++ {
+			registry.IncHTTP(http.MethodGet, http.StatusOK)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 2000; i++ {
+			registry.WriteBase(io.Discard, "test", "ui")
+		}
+	}()
+	wg.Wait()
 }

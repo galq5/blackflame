@@ -2,9 +2,11 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/galq/blackflame/internal/config"
@@ -51,26 +53,46 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	cfg := s.app.Config(r.Context())
+	if cfg == nil {
+		writeError(w, http.StatusServiceUnavailable, "config_unavailable", "configuration is not loaded")
+		return
+	}
+	publicCfg := cfg.PublicSnapshot()
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	s.app.Metrics.WriteBase(w, s.app.Version.Version, string(s.app.Mode))
 	discoveryStatus := s.app.Discovery.Status()
+	visibleCounts := map[string]int{}
+	for _, board := range publicCfg.Boards {
+		for _, section := range board.Sections {
+			for _, item := range section.Items {
+				switch item.Source {
+				case config.SourceDocker:
+					visibleCounts[config.SourceDocker]++
+				case config.SourceKubernetes:
+					visibleCounts[config.SourceKubernetes]++
+				}
+			}
+		}
+	}
 	fmt.Fprintln(w, "# HELP blackflame_discovery_last_success_timestamp Last successful discovery sync.")
 	fmt.Fprintln(w, "# TYPE blackflame_discovery_last_success_timestamp gauge")
-	fmt.Fprintln(w, "# HELP blackflame_discovery_items Items returned by the last discovery sync.")
+	fmt.Fprintln(w, "# HELP blackflame_discovery_items Public items returned by discovery.")
 	fmt.Fprintln(w, "# TYPE blackflame_discovery_items gauge")
 	for _, entry := range []struct {
 		source string
 		status discovery.SourceStatus
 	}{
-		{"docker", discoveryStatus.Docker},
-		{"kubernetes", discoveryStatus.Kubernetes},
+		{config.SourceDocker, discoveryStatus.Docker},
+		{config.SourceKubernetes, discoveryStatus.Kubernetes},
 	} {
 		if !entry.status.LastSync.IsZero() {
 			fmt.Fprintf(w, "blackflame_discovery_last_success_timestamp{source=%q} %d\n", entry.source, entry.status.LastSync.Unix())
 		}
-		fmt.Fprintf(w, "blackflame_discovery_items{source=%q} %d\n", entry.source, entry.status.Count)
+		fmt.Fprintf(w, "blackflame_discovery_items{source=%q} %d\n", entry.source, visibleCounts[entry.source])
 	}
-	results := s.app.Status.ResultsFor(s.app.Config(r.Context()).PublicSnapshot())
+	results := s.app.Status.ResultsFor(publicCfg)
 	keys := make([]string, 0, len(results))
 	for key := range results {
 		keys = append(keys, key)
@@ -183,6 +205,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "stream_unsupported", "streaming is not supported")
 		return
 	}
+	select {
+	case s.sseSlots <- struct{}{}:
+		defer func() { <-s.sseSlots }()
+	default:
+		writeError(w, http.StatusServiceUnavailable, "too_many_streams", "too many event streams; try again later")
+		return
+	}
 	ctx := r.Context()
 	authenticated := s.sessionFromRequest(ctx, r) != nil
 	cfg := s.app.Config(ctx)
@@ -213,6 +242,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-s.shutdownCh:
+			return
 		case <-heartbeat.C:
 			fmt.Fprint(w, ": heartbeat\n\n")
 			flusher.Flush()
@@ -230,7 +261,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			if authenticated {
 				authenticated = s.sessionFromRequest(ctx, r) != nil
 			}
-			if event.Type == "status" {
+			switch event.Type {
+			case "status":
 				var result statuspkg.Result
 				if err := json.Unmarshal(event.Data, &result); err != nil {
 					continue
@@ -238,12 +270,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				if !statusVisible(s.app.Config(ctx), result.Key, authenticated) {
 					continue
 				}
-			} else if !authenticated {
-				// Default-deny: no other event type has a visibility
-				// filter today, so anonymous streams only ever receive
-				// status events rather than whatever a future publisher
-				// emits.
-				continue
+			case "config":
+				// Config notifications contain no content; clients respond by
+				// re-fetching bootstrap, which applies the normal visibility
+				// filtering.
+			default:
+				// Default-deny: no other event type has a visibility filter
+				// today, so anonymous streams only ever receive status/config
+				// notifications rather than whatever a future publisher emits.
+				if !authenticated {
+					continue
+				}
 			}
 			fmt.Fprintf(w, "data: %s\n\n", payload)
 			flusher.Flush()
@@ -252,7 +289,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func statusVisible(cfg *config.Config, key string, authenticated bool) bool {
-	if cfg == nil {
+	if cfg == nil || !cfg.Status.Enabled {
 		return false
 	}
 	for _, board := range cfg.Boards {
@@ -264,6 +301,9 @@ func statusVisible(cfg *config.Config, key string, authenticated bool) bool {
 				continue
 			}
 			for _, item := range section.Items {
+				if !item.Checkable() {
+					continue
+				}
 				if (authenticated || (item.IsPublic() && !item.Hidden)) && item.Key(board.Slug) == key {
 					return true
 				}
@@ -275,7 +315,11 @@ func statusVisible(cfg *config.Config, key string, authenticated bool) bool {
 
 func (s *Server) handleWeather(w http.ResponseWriter, r *http.Request) {
 	cfg := s.app.Config(r.Context())
-	if cfg == nil || !cfg.Weather.Enabled {
+	if cfg == nil {
+		writeError(w, http.StatusServiceUnavailable, "config_unavailable", "configuration is not loaded")
+		return
+	}
+	if !cfg.Weather.Enabled {
 		writeError(w, http.StatusNotFound, "weather_disabled", "weather is not configured")
 		return
 	}
@@ -308,11 +352,22 @@ func (s *Server) handleIconList(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleIconUpload(w http.ResponseWriter, r *http.Request) {
-	session := s.requireAdminMutation(w, r)
+	session := s.requireWritableAdminMutation(w, r)
 	if session == nil {
 		return
 	}
-	if err := r.ParseMultipartForm(2 << 20); err != nil {
+	const maxUpload = 2 << 20
+	if r.ContentLength > maxUpload {
+		writeError(w, http.StatusRequestEntityTooLarge, "icon_too_large", "icon upload must be smaller than 2 MiB")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxUpload)
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "icon_too_large", "icon upload must be smaller than 2 MiB")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "invalid_upload", "invalid multipart upload")
 		return
 	}
@@ -334,7 +389,21 @@ func (s *Server) handleCustomCSS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	cfg := s.app.Config(r.Context())
-	if cfg != nil {
-		_, _ = w.Write([]byte(cfg.Theme.CustomCSS))
+	if cfg == nil {
+		return
 	}
+	css := cfg.Theme.CustomCSS
+	if slug := strings.TrimSpace(r.URL.Query().Get("board")); slug != "" {
+		authenticated := s.sessionFromRequest(r.Context(), r) != nil
+		for _, board := range cfg.Boards {
+			if board.Slug != slug || (!authenticated && !board.IsPublic()) {
+				continue
+			}
+			if board.Theme != nil && board.Theme.CustomCSS != "" {
+				css = board.Theme.CustomCSS
+			}
+			break
+		}
+	}
+	_, _ = w.Write([]byte(css))
 }

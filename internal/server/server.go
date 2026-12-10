@@ -107,6 +107,16 @@ func (a *App) Reload(ctx context.Context) error {
 	return a.Store.Reload(ctx)
 }
 
+// InvalidateConfig drops the merged/decorated config cache without reloading
+// the authoritative store. Watchers use this after the store has already
+// swapped in a new snapshot.
+func (a *App) InvalidateConfig() {
+	a.configCacheMu.Lock()
+	a.configCache = nil
+	a.configCacheSource = nil
+	a.configCacheMu.Unlock()
+}
+
 type Server struct {
 	app             *App
 	basePath        string
@@ -114,7 +124,12 @@ type Server struct {
 	shutdownTimeout time.Duration
 	logger          *slog.Logger
 	baseCancel      context.CancelFunc
+	shutdownCh      chan struct{}
+	shutdownOnce    sync.Once
+	sseSlots        chan struct{}
 }
+
+const maxSSEConnections = 256
 
 func New(app *App, listen, basePath string, shutdownTimeout time.Duration) *Server {
 	server := &Server{
@@ -122,6 +137,8 @@ func New(app *App, listen, basePath string, shutdownTimeout time.Duration) *Serv
 		basePath:        normalizeBasePath(basePath),
 		shutdownTimeout: shutdownTimeout,
 		logger:          app.Logger,
+		shutdownCh:      make(chan struct{}),
+		sseSlots:        make(chan struct{}, maxSSEConnections),
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	server.baseCancel = baseCancel
@@ -142,7 +159,10 @@ func New(app *App, listen, basePath string, shutdownTimeout time.Duration) *Serv
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s.routes(mux)
-	handler := s.securityHeaders(s.recoverer(s.logging(s.metricsMiddleware(mux))))
+	// Recovery sits inside logging and metrics so panics are logged and
+	// counted like any other request, and inside the security headers so the
+	// error response still carries them.
+	handler := s.securityHeaders(s.logging(s.metricsMiddleware(s.recoverer(mux))))
 	return withBasePath(s.basePath, handler)
 }
 
@@ -156,13 +176,19 @@ func (s *Server) Run(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
-		// Cancel request contexts first so long-lived SSE handlers return
-		// instead of holding graceful shutdown open until the deadline.
-		s.baseCancel()
+		// Signal long-lived SSE handlers to return without canceling the base
+		// request context. Canceling BaseContext here would abort in-flight
+		// mutations and database work instead of letting graceful shutdown
+		// finish them.
+		s.shutdownOnce.Do(func() { close(s.shutdownCh) })
 		s.logger.Info("shutting down http server")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout)
 		defer cancel()
-		if err := s.httpServer.Shutdown(shutdownCtx); err != nil {
+		err := s.httpServer.Shutdown(shutdownCtx)
+		// Now that graceful shutdown has completed (or timed out), cancel any
+		// remaining request contexts before closing the process.
+		s.baseCancel()
+		if err != nil {
 			s.logger.Warn("graceful shutdown timed out; forcing close", "error", err)
 			_ = s.httpServer.Close()
 		}
@@ -237,6 +263,15 @@ func withBasePath(base string, next http.Handler) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Operational endpoints stay reachable at the root. Container and
+		// Kubernetes healthchecks are commonly configured against /healthz
+		// and /readyz, and ServiceMonitors scrape /metrics, regardless of the
+		// public base path.
+		switch r.URL.Path {
+		case "/healthz", "/readyz", "/metrics":
+			next.ServeHTTP(w, r)
+			return
+		}
 		if r.URL.Path == base {
 			http.Redirect(w, r, base+"/", http.StatusMovedPermanently)
 			return

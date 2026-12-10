@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,11 +23,23 @@ type boardPayload struct {
 	Public *bool  `json:"public"`
 }
 
+type boardUpdatePayload struct {
+	Slug   *string `json:"slug"`
+	Name   *string `json:"name"`
+	Public *bool   `json:"public"`
+}
+
 type sectionPayload struct {
 	BoardID int64  `json:"boardId"`
 	Name    string `json:"name"`
 	Public  *bool  `json:"public"`
 	Pinned  bool   `json:"pinned"`
+}
+
+type sectionUpdatePayload struct {
+	Name   *string `json:"name"`
+	Public *bool   `json:"public"`
+	Pinned *bool   `json:"pinned"`
 }
 
 type itemPayload struct {
@@ -44,22 +57,25 @@ type itemPayload struct {
 	Config       map[string]any `json:"config"`
 }
 
+type itemUpdatePayload struct {
+	BoardID      *int64          `json:"boardId"`
+	SectionID    *int64          `json:"sectionId"`
+	Kind         *string         `json:"kind"`
+	Name         *string         `json:"name"`
+	URL          *string         `json:"url"`
+	Icon         *string         `json:"icon"`
+	Description  *string         `json:"description"`
+	Public       *bool           `json:"public"`
+	Pinned       *bool           `json:"pinned"`
+	Hidden       *bool           `json:"hidden"`
+	CheckEnabled *bool           `json:"checkEnabled"`
+	Config       *map[string]any `json:"config"`
+}
+
 type reorderPayload struct {
 	BoardID   int64   `json:"boardId"`
 	SectionID int64   `json:"sectionId"`
 	IDs       []int64 `json:"ids"`
-}
-
-type settingsPayload struct {
-	Branding  *config.Branding  `json:"branding"`
-	Theme     *config.Theme     `json:"theme"`
-	Layout    *config.Layout    `json:"layout"`
-	Widgets   *config.Widgets   `json:"widgets"`
-	Search    *config.Search    `json:"search"`
-	Weather   *config.Weather   `json:"weather"`
-	Status    *config.Status    `json:"status"`
-	Discovery *config.Discovery `json:"discovery"`
-	Icons     *config.Icons     `json:"icons"`
 }
 
 func (s *Server) requireWritableAdminMutation(w http.ResponseWriter, r *http.Request) *auth.Session {
@@ -107,18 +123,41 @@ func (s *Server) handleUpdateBoard(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
 		return
 	}
-	var payload boardPayload
+	cfg, err := store.LoadConfig(r.Context(), s.app.DB)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "config_unavailable", "configuration is not loaded")
+		return
+	}
+	var existing *config.Board
+	for i := range cfg.Boards {
+		if cfg.Boards[i].ID == id {
+			existing = &cfg.Boards[i]
+			break
+		}
+	}
+	if existing == nil {
+		writeError(w, http.StatusNotFound, "not_found", "not found")
+		return
+	}
+	var payload boardUpdatePayload
 	if !readJSON(w, r, &payload) {
 		return
 	}
-	payload.Slug = strings.TrimSpace(payload.Slug)
-	payload.Name = strings.TrimSpace(payload.Name)
-	public := payload.Public == nil || *payload.Public
-	if err := validateBoard(payload.Slug, payload.Name); err != nil {
+	slug, name, public := existing.Slug, existing.Name, existing.IsPublic()
+	if payload.Slug != nil {
+		slug = strings.TrimSpace(*payload.Slug)
+	}
+	if payload.Name != nil {
+		name = strings.TrimSpace(*payload.Name)
+	}
+	if payload.Public != nil {
+		public = *payload.Public
+	}
+	if err := validateBoard(slug, name); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_board", err.Error())
 		return
 	}
-	if err := store.UpdateBoard(r.Context(), s.app.DB, id, payload.Slug, payload.Name, public); err != nil {
+	if err := store.UpdateBoard(r.Context(), s.app.DB, id, slug, name, public); err != nil {
 		s.handleStoreError(w, err)
 		return
 	}
@@ -179,17 +218,46 @@ func (s *Server) handleUpdateSection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
 		return
 	}
-	var payload sectionPayload
+	cfg, err := store.LoadConfig(r.Context(), s.app.DB)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "config_unavailable", "configuration is not loaded")
+		return
+	}
+	var existing *config.Section
+	for bi := range cfg.Boards {
+		for si := range cfg.Boards[bi].Sections {
+			if cfg.Boards[bi].Sections[si].ID == id {
+				existing = &cfg.Boards[bi].Sections[si]
+				break
+			}
+		}
+		if existing != nil {
+			break
+		}
+	}
+	if existing == nil {
+		writeError(w, http.StatusNotFound, "not_found", "not found")
+		return
+	}
+	var payload sectionUpdatePayload
 	if !readJSON(w, r, &payload) {
 		return
 	}
-	payload.Name = strings.TrimSpace(payload.Name)
-	if payload.Name == "" {
+	name, public, pinned := existing.Name, existing.IsPublic(), existing.Pinned
+	if payload.Name != nil {
+		name = strings.TrimSpace(*payload.Name)
+	}
+	if payload.Public != nil {
+		public = *payload.Public
+	}
+	if payload.Pinned != nil {
+		pinned = *payload.Pinned
+	}
+	if name == "" {
 		writeError(w, http.StatusBadRequest, "invalid_section", "name is required")
 		return
 	}
-	public := payload.Public == nil || *payload.Public
-	if err := store.UpdateSection(r.Context(), s.app.DB, id, payload.Name, public, payload.Pinned); err != nil {
+	if err := store.UpdateSection(r.Context(), s.app.DB, id, name, public, pinned); err != nil {
 		s.handleStoreError(w, err)
 		return
 	}
@@ -244,15 +312,98 @@ func (s *Server) handleUpdateItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_id", err.Error())
 		return
 	}
-	var payload itemPayload
+	cfg, err := store.LoadConfig(r.Context(), s.app.DB)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "config_unavailable", "configuration is not loaded")
+		return
+	}
+	var existing *config.Item
+	var existingBoardID, existingSectionID int64
+	for bi := range cfg.Boards {
+		for si := range cfg.Boards[bi].Sections {
+			for ii := range cfg.Boards[bi].Sections[si].Items {
+				if cfg.Boards[bi].Sections[si].Items[ii].ID == id {
+					existing = &cfg.Boards[bi].Sections[si].Items[ii]
+					existingBoardID = cfg.Boards[bi].ID
+					existingSectionID = cfg.Boards[bi].Sections[si].ID
+					break
+				}
+			}
+			if existing != nil {
+				break
+			}
+		}
+		if existing != nil {
+			break
+		}
+	}
+	if existing == nil {
+		writeError(w, http.StatusNotFound, "not_found", "not found")
+		return
+	}
+	var payload itemUpdatePayload
 	if !readJSON(w, r, &payload) {
 		return
 	}
-	if err := validateItem(payload); err != nil {
+	boardID, sectionID := existingBoardID, existingSectionID
+	if payload.BoardID != nil {
+		boardID = *payload.BoardID
+	}
+	if payload.SectionID != nil {
+		sectionID = *payload.SectionID
+	}
+	kind, name, rawURL, icon, description := existing.Kind, existing.Name, existing.URL, existing.Icon, existing.Description
+	if payload.Kind != nil {
+		kind = *payload.Kind
+	}
+	if payload.Name != nil {
+		name = *payload.Name
+	}
+	if payload.URL != nil {
+		rawURL = *payload.URL
+	}
+	if payload.Icon != nil {
+		icon = *payload.Icon
+	}
+	if payload.Description != nil {
+		description = *payload.Description
+	}
+	public, pinned, hidden, check := existing.IsPublic(), existing.Pinned, existing.Hidden, existing.IsCheckEnabled()
+	if payload.Public != nil {
+		public = *payload.Public
+	}
+	if payload.Pinned != nil {
+		pinned = *payload.Pinned
+	}
+	if payload.Hidden != nil {
+		hidden = *payload.Hidden
+	}
+	if payload.CheckEnabled != nil {
+		check = *payload.CheckEnabled
+	}
+	itemConfig := existing.Config
+	if payload.Config != nil {
+		itemConfig = *payload.Config
+	}
+	resolved := itemPayload{
+		BoardID:      boardID,
+		SectionID:    sectionID,
+		Kind:         kind,
+		Name:         name,
+		URL:          rawURL,
+		Icon:         icon,
+		Description:  description,
+		Public:       config.Bool(public),
+		Pinned:       pinned,
+		Hidden:       hidden,
+		CheckEnabled: config.Bool(check),
+		Config:       itemConfig,
+	}
+	if err := validateItem(resolved); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_item", err.Error())
 		return
 	}
-	if err := store.UpdateItem(r.Context(), s.app.DB, id, itemInput(payload)); err != nil {
+	if err := store.UpdateItem(r.Context(), s.app.DB, id, itemInput(resolved)); err != nil {
 		s.handleStoreError(w, err)
 		return
 	}
@@ -346,41 +497,54 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if s.requireWritableAdminMutation(w, r) == nil {
 		return
 	}
-	var payload settingsPayload
+	var payload map[string]json.RawMessage
 	if !readJSON(w, r, &payload) {
 		return
 	}
 	cfg, err := store.LoadConfig(r.Context(), s.app.DB)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "settings_unavailable", err.Error())
+		writeError(w, http.StatusInternalServerError, "settings_unavailable", "settings could not be loaded")
 		return
 	}
-	if payload.Branding != nil {
-		cfg.Branding = *payload.Branding
+	// Apply each provided category by unmarshalling into the existing value.
+	// encoding/json preserves fields that are absent from the request, which
+	// gives PATCH semantics even for nested widget settings.
+	apply := func(key string, target any) bool {
+		raw, ok := payload[key]
+		if !ok {
+			return true
+		}
+		if err := json.Unmarshal(raw, target); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_settings", fmt.Sprintf("%s: %v", key, err))
+			return false
+		}
+		return true
 	}
-	if payload.Theme != nil {
-		cfg.Theme = *payload.Theme
+	if !apply("branding", &cfg.Branding) ||
+		!apply("theme", &cfg.Theme) ||
+		!apply("layout", &cfg.Layout) ||
+		!apply("widgets", &cfg.Widgets) ||
+		!apply("search", &cfg.Search) ||
+		!apply("weather", &cfg.Weather) ||
+		!apply("status", &cfg.Status) ||
+		!apply("discovery", &cfg.Discovery) ||
+		!apply("icons", &cfg.Icons) {
+		return
 	}
-	if payload.Layout != nil {
-		cfg.Layout = *payload.Layout
-	}
-	if payload.Widgets != nil {
-		cfg.Widgets = *payload.Widgets
-	}
-	if payload.Search != nil {
-		cfg.Search = *payload.Search
-	}
-	if payload.Weather != nil {
-		cfg.Weather = *payload.Weather
-	}
-	if payload.Status != nil {
-		cfg.Status = *payload.Status
-	}
-	if payload.Discovery != nil {
-		cfg.Discovery = *payload.Discovery
-	}
-	if payload.Icons != nil {
-		cfg.Icons = *payload.Icons
+	// Maps need replacement rather than merge semantics so removing a theme
+	// variable through PATCH actually removes it.
+	if raw, ok := payload["theme"]; ok {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err == nil {
+			if variables, present := fields["variables"]; present {
+				var next map[string]string
+				if err := json.Unmarshal(variables, &next); err != nil {
+					writeError(w, http.StatusBadRequest, "invalid_settings", "theme.variables: "+err.Error())
+					return
+				}
+				cfg.Theme.Variables = next
+			}
+		}
 	}
 	if err := cfg.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_settings", err.Error())
