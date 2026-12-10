@@ -61,6 +61,8 @@ const state = {
   weatherTimer: null,
   configError: '',
   discovery: null,
+  reloadTimer: null,
+  themeVars: new Set(),
 };
 
 function esc(value) {
@@ -86,7 +88,9 @@ function safeDecode(value) {
 }
 
 function numberValue(element, fallback) {
-  const parsed = Number(element?.value);
+  const raw = element?.value;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const parsed = Number(raw);
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
@@ -255,7 +259,8 @@ function navigateBoard(slug) {
 
 function applyTheme() {
   const globalTheme = state.config?.theme || {};
-  const boardTheme = currentBoard()?.theme || {};
+  const board = currentBoard();
+  const boardTheme = board?.theme || {};
   const theme = {
     ...globalTheme,
     ...boardTheme,
@@ -265,16 +270,22 @@ function applyTheme() {
   const preset = PRESETS[presetName] || PRESETS.blackflame;
   const variables = { ...preset, ...(theme.variables || {}) };
   const root = document.documentElement;
+  const nextVars = new Set(Object.keys(variables));
+  for (const key of state.themeVars) {
+    if (!nextVars.has(key)) root.style.removeProperty(`--bf-${key}`);
+  }
   for (const [key, value] of Object.entries(variables)) {
     root.style.setProperty(`--bf-${key}`, value);
   }
+  state.themeVars = nextVars;
   root.style.colorScheme = presetName === 'light' ? 'light' : 'dark';
   const custom = $('#custom-css');
   if (custom) {
     // Cache-bust on content changes instead of on every load so board
     // switches and saves do not re-download the stylesheet.
-    const signature = hashString(`${presetName}|${theme.customCss || ''}|${JSON.stringify(theme.variables || {})}`);
-    const url = `${BASE}custom.css?v=${signature}`;
+    const signature = hashString(`${presetName}|${theme.customCss || ''}|${JSON.stringify(theme.variables || {})}|${board?.slug || ''}`);
+    let url = `${BASE}custom.css?v=${signature}`;
+    if (board?.slug) url += `&board=${encodeURIComponent(board.slug)}`;
     if (custom.getAttribute('href') !== url) custom.setAttribute('href', url);
   }
 }
@@ -704,8 +715,14 @@ function computeSearch(query) {
       const haystack = `${item.name || ''} ${item.description || ''} ${item.url || ''} ${item.group || ''}`.toLowerCase();
       return haystack.includes(needle);
     })
+    .map(({ item, section }) => ({
+      item,
+      section,
+      nameMatch: String(item.name || '').toLowerCase().includes(needle) ? 0 : 1,
+    }))
     .sort((a, b) => {
       if (a.item.pinned !== b.item.pinned) return a.item.pinned ? -1 : 1;
+      if (a.nameMatch !== b.nameMatch) return a.nameMatch - b.nameMatch;
       return String(a.item.name).localeCompare(String(b.item.name));
     })
     .slice(0, 12);
@@ -974,7 +991,7 @@ function renderThemeSettings(theme) {
   if (theme.preset && !PRESETS[theme.preset]) presetOptions.push(theme.preset);
   return `
     <div class="form-grid">
-      <div class="field"><label>Preset</label><select data-theme-preset>${presetOptions.map((name) => `<option value="${name}" ${theme.preset === name ? 'selected' : ''}>${name}</option>`).join('')}</select></div>
+      <div class="field"><label>Preset</label><select data-theme-preset>${presetOptions.map((name) => `<option value="${esc(name)}" ${theme.preset === name ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select></div>
       <div class="field"><label>Radius</label><input data-theme-text="radius" value="${esc(variables.radius || '18px')}"></div>
       ${Object.entries(fields).map(([key, label]) => `<div class="field"><label>${label}</label><div class="color-row"><input type="text" data-theme-text="${key}" value="${esc(variables[key] || '')}"><input type="color" data-theme-var="${key}" value="${esc(variables[key] || '#000000')}"></div></div>`).join('')}
       <div class="field full"><label>Custom CSS</label><textarea data-custom-css placeholder="/* Extra CSS served from /custom.css */">${esc(theme.customCss || '')}</textarea><div class="hint">Custom CSS is served as a separate stylesheet. Only administrators can edit it.</div></div>
@@ -1061,7 +1078,7 @@ function renderIntegrationsSettings(widgets) {
 
     <h3 style="margin-top:22px">Kubernetes</h3>
     <div class="form-grid">
-      ${widgetBaseFields('kubernetes', kubernetes, false)}
+      ${widgetBaseFields('kubernetes', kubernetes, true)}
       <div class="field"><label>API URL</label><input data-kubernetes-api value="${esc(kubernetes.api || '')}" placeholder="In-cluster if empty"></div>
       ${secretFields('kubernetes-token', 'Service account token', kubernetes.token || {})}
       <div class="field"><label>CA file</label><input data-kubernetes-ca value="${esc(kubernetes.caFile || '')}" placeholder="/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"></div>
@@ -1243,8 +1260,16 @@ function collectIntegrationsSettings() {
     .map((line) => line.trim())
     .filter(Boolean)
     .map((line) => {
-      const parts = line.split('|').map((part) => part.trim());
-      return { label: parts[0] || '', query: parts[1] || '', unit: parts[2] || '' };
+      const parts = line.split('|');
+      if (parts.length === 1) {
+        return { label: parts[0].trim(), query: '', unit: '' };
+      }
+      const label = parts.shift().trim();
+      if (parts.length === 1) {
+        return { label, query: parts[0].trim(), unit: '' };
+      }
+      const unit = parts.pop().trim();
+      return { label, query: parts.join('|').trim(), unit };
     })
     .filter((query) => query.label && query.query);
   return {
@@ -1301,14 +1326,18 @@ function collectLayoutSettings() {
 }
 
 function collectThemeSettings() {
-  const variables = {};
+  // Start from the existing variables so font/shadow/tileSize and other keys
+  // not rendered by the simple color editor are not silently discarded.
+  const variables = { ...(state.settings?.theme?.variables || {}) };
   for (const input of $$('[data-theme-var]')) {
     // Empty values mean "fall back to the preset"; saving "" would strip
     // the variable and snap the UI to a different theme.
     if (input.value.trim()) variables[input.dataset.themeVar] = input.value.trim();
+    else delete variables[input.dataset.themeVar];
   }
   for (const input of $$('[data-theme-text]')) {
     if (input.value.trim()) variables[input.dataset.themeText] = input.value.trim();
+    else delete variables[input.dataset.themeText];
   }
   return {
     preset: $('[data-theme-preset]')?.value || 'blackflame',
@@ -1455,10 +1484,12 @@ async function load() {
     if (!boot.authenticated) state.editing = false;
     if (boot.editable === false && boot.readOnly) state.editing = false;
     chooseBoard();
+    computeSearch(state.search || '');
     applyTheme();
     render();
     document.title = `${currentBoard()?.name || branding().name} · ${branding().name}`;
     connectEvents();
+    startPolling();
     loadWeather();
     loadWidgets();
     if (!state.weatherTimer) state.weatherTimer = setInterval(loadWeather, 10 * 60 * 1000);
@@ -1497,20 +1528,31 @@ async function loadWeather() {
   }
 }
 
+function scheduleReload() {
+  if (state.reloadTimer) return;
+  state.reloadTimer = setTimeout(() => {
+    state.reloadTimer = null;
+    load();
+  }, 250);
+}
+
 function connectEvents() {
   if (state.eventSource) state.eventSource.close();
   if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
   const source = new EventSource(API('api/v1/events'));
   state.eventSource = source;
   source.onopen = () => {
-    if (state.pollTimer) {
-      clearInterval(state.pollTimer);
-      state.pollTimer = null;
-    }
+    // Status polling stays active even while SSE is healthy. SSE is a fast
+    // path; the poll guarantees eventual convergence if the hub drops events
+    // for a slow subscriber.
   };
   source.onmessage = (event) => {
     try {
       const payload = JSON.parse(event.data);
+      if (payload.type === 'config') {
+        scheduleReload();
+        return;
+      }
       if (payload.type === 'status' && payload.data?.key) {
         state.status[payload.data.key] = payload.data;
         updateStatusDots();
@@ -1583,6 +1625,7 @@ async function handleLogout() {
 async function saveItem(form) {
   const fd = new FormData(form);
   const id = fd.get('id');
+  const existing = id ? findItem(Number(id)) : null;
   const payload = {
     boardId: Number(fd.get('boardId')),
     sectionId: Number(fd.get('sectionId')),
@@ -1595,6 +1638,7 @@ async function saveItem(form) {
     pinned: fd.get('pinned') === 'on',
     hidden: fd.get('hidden') === 'on',
     checkEnabled: fd.get('checkEnabled') === 'on',
+    config: existing?.config,
   };
   try {
     if (id) {
@@ -1681,6 +1725,7 @@ async function deleteBoard(id) {
   if (!window.confirm('Delete this board and all its content?')) return;
   try {
     await api(`api/v1/boards/${id}`, { method: 'DELETE' });
+    closeModal();
     await load();
     toast('Board deleted', 'success');
   } catch (error) {
@@ -1951,6 +1996,7 @@ window.addEventListener('popstate', () => {
   computeSearch(state.search || '');
   applyTheme();
   render();
+  document.title = `${currentBoard()?.name || branding().name} · ${branding().name}`;
 });
 
 window.addEventListener('beforeunload', () => {
@@ -1960,6 +2006,7 @@ window.addEventListener('beforeunload', () => {
   if (state.weatherTimer) clearInterval(state.weatherTimer);
   if (state.widgetsTimer) clearInterval(state.widgetsTimer);
   if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
+  if (state.reloadTimer) clearTimeout(state.reloadTimer);
 });
 
 load();
