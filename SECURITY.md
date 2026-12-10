@@ -37,12 +37,13 @@ Out of scope:
 ## Default posture
 
 - No default password.
-- Set `BLACKFLAME_PASSWORD` before exposing a fresh instance to an untrusted network; otherwise the first visitor can claim the setup screen.
+- Set `BLACKFLAME_PASSWORD` before exposing a fresh instance to an untrusted network; otherwise the first visitor can claim the setup screen. First-run setup requires a same-origin JSON request and is rate limited.
 - Private content is filtered server-side.
 - Discovery is read-only.
 - No arbitrary command execution.
 - No telemetry.
 - Container images run as non-root and support a read-only root filesystem.
+- The SQLite database, WAL/SHM sidecars, backups, and YAML exports are written with owner-only permissions.
 
 ## Proxies and rate limiting
 

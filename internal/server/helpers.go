@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -38,6 +39,11 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 
 func readJSON(w http.ResponseWriter, r *http.Request, target any) bool {
 	defer r.Body.Close()
+	contentType := strings.TrimSpace(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0])
+	if !strings.EqualFold(contentType, "application/json") {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+		return false
+	}
 	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
 	if err := decoder.Decode(target); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON body: "+err.Error())
@@ -143,6 +149,51 @@ func isSecureRequest(r *http.Request) bool {
 	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
+// sameOriginRequest rejects obvious cross-site browser requests. It is a
+// defense-in-depth check in addition to JSON content-type enforcement and the
+// CSRF header required by authenticated mutations.
+func sameOriginRequest(r *http.Request) bool {
+	if site := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); site != "" {
+		if site != "same-origin" && site != "none" {
+			return false
+		}
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	host := r.Host
+	if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); forwarded != "" {
+		host = forwarded
+	}
+	hostName, hostPort, err := net.SplitHostPort(host)
+	if err != nil {
+		hostName = strings.Trim(host, "[]")
+		hostPort = ""
+	}
+	if !strings.EqualFold(hostName, parsed.Hostname()) {
+		return false
+	}
+	if hostPort == "" {
+		// No explicit port on the request host (common behind proxies).
+		return true
+	}
+	originPort := parsed.Port()
+	if originPort == "" {
+		switch strings.ToLower(parsed.Scheme) {
+		case "https":
+			originPort = "443"
+		case "http":
+			originPort = "80"
+		}
+	}
+	return originPort == hostPort
+}
+
 // clientIP returns the address rate limiting and audit logging key on.
 // X-Forwarded-For is only honored when the operator explicitly opts in via
 // BLACKFLAME_TRUST_FORWARDED_FOR: without a configured trusted proxy the
@@ -204,11 +255,17 @@ func (s *Server) handleStoreError(w http.ResponseWriter, err error) {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "not found")
 		return
+	case errors.Is(err, store.ErrInvalidInput):
+		writeError(w, http.StatusBadRequest, "invalid_reference", err.Error())
+		return
 	case errors.Is(err, store.ErrLastBoard):
 		writeError(w, http.StatusConflict, "last_board", err.Error())
 		return
 	case isUniqueViolation(err):
 		writeError(w, http.StatusConflict, "conflict", "a record with the same unique value already exists")
+		return
+	case isForeignKeyViolation(err):
+		writeError(w, http.StatusBadRequest, "invalid_reference", "referenced content does not exist")
 		return
 	}
 	// Unknown failures are server faults: do not echo driver or filesystem
@@ -222,4 +279,11 @@ func isUniqueViolation(err error) bool {
 		return false
 	}
 	return strings.Contains(err.Error(), "UNIQUE constraint failed")
+}
+
+func isForeignKeyViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "FOREIGN KEY constraint failed")
 }

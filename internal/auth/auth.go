@@ -112,6 +112,10 @@ func (m *Manager) Login(ctx context.Context, password, clientIP string) (*Sessio
 	}
 	m.limiter.Success(clientIP)
 
+	// Opportunistically prune expired sessions so a long-running process does
+	// not accumulate rows between restarts.
+	_, _ = m.db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= ?`, time.Now().UTC().Format(time.RFC3339))
+
 	id, err := randomToken(32)
 	if err != nil {
 		return nil, err
@@ -223,6 +227,18 @@ func VerifyPassword(password, encoded string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("decode hash: %w", err)
 	}
+	if len(salt) == 0 || len(expected) == 0 {
+		return false, fmt.Errorf("password hash has empty salt or digest")
+	}
+	if len(salt) > 1024 || len(expected) > 1024 {
+		return false, fmt.Errorf("password hash salt or digest is too large")
+	}
+	if memory < 8 || iterations < 1 || parallelism < 1 || parallelism > 255 {
+		return false, fmt.Errorf("password hash has invalid parameters")
+	}
+	if memory > 1<<20 || iterations > 64 || parallelism > 64 {
+		return false, fmt.Errorf("password hash parameters are too large")
+	}
 	actual := argon2.IDKey([]byte(password), salt, uint32(iterations), uint32(memory), uint8(parallelism), uint32(len(expected)))
 	return subtle.ConstantTimeCompare(actual, expected) == 1, nil
 }
@@ -251,8 +267,9 @@ func newLimiter(max int, window time.Duration) *limiter {
 	return &limiter{max: max, window: window, attempts: map[string]*attempt{}}
 }
 
-// maxTrackedAttempts bounds the limiter map so attacker-supplied keys can
-// grow it (and the sweep cost) without limit.
+// maxTrackedAttempts bounds the limiter map so attacker-supplied keys cannot
+// grow it (and the sweep cost) without limit. When full, the oldest entry is
+// evicted rather than failing closed for every new client.
 const maxTrackedAttempts = 8192
 
 func (l *limiter) Allow(key string) bool {
@@ -267,9 +284,20 @@ func (l *limiter) Allow(key string) bool {
 	entry, ok := l.attempts[key]
 	if !ok || now.After(entry.reset) {
 		if len(l.attempts) >= maxTrackedAttempts {
-			// Fail closed: unknown keys are refused once the table is
-			// full rather than letting it grow unboundedly.
-			return false
+			// Evict the entry with the earliest reset rather than failing
+			// closed for every new client once the table is full. Failing
+			// closed here lets an attacker with many source addresses lock
+			// legitimate users out of the login endpoint.
+			var oldestKey string
+			var oldest time.Time
+			for attemptKey, candidate := range l.attempts {
+				if oldestKey == "" || candidate.reset.Before(oldest) {
+					oldestKey, oldest = attemptKey, candidate.reset
+				}
+			}
+			if oldestKey != "" {
+				delete(l.attempts, oldestKey)
+			}
 		}
 		l.attempts[key] = &attempt{count: 1, reset: now.Add(l.window)}
 		return true
@@ -285,6 +313,17 @@ func (l *limiter) Success(key string) {
 	l.mu.Lock()
 	delete(l.attempts, key)
 	l.mu.Unlock()
+}
+
+// AllowAttempt exposes the same per-client limiter used for login so
+// first-run setup cannot be used to run Argon2 unboundedly.
+func (m *Manager) AllowAttempt(clientIP string) bool {
+	return m.limiter.Allow(clientIP)
+}
+
+// ClearAttempts resets the limiter for a client after a successful setup.
+func (m *Manager) ClearAttempts(clientIP string) {
+	m.limiter.Success(clientIP)
 }
 
 func SessionTTL() time.Duration { return sessionTTL }

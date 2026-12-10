@@ -26,6 +26,10 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
+	if !sameOriginRequest(r) {
+		writeError(w, http.StatusForbidden, "invalid_origin", "cross-site setup requests are not allowed")
+		return
+	}
 	configured, err := s.app.Auth.PasswordConfigured(r.Context())
 	if err != nil {
 		s.logger.Error("check password configuration", "error", err)
@@ -44,10 +48,15 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "weak_password", "password must be at least 8 characters")
 		return
 	}
+	if !s.app.Auth.AllowAttempt(clientIP(r)) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many attempts; try again later")
+		return
+	}
 	if err := s.app.Auth.SetPassword(r.Context(), payload.Password); err != nil {
 		s.handleStoreError(w, err)
 		return
 	}
+	s.app.Auth.ClearAttempts(clientIP(r))
 	session, err := s.app.Auth.Login(r.Context(), payload.Password, clientIP(r))
 	if err != nil {
 		s.handleStoreError(w, err)
@@ -63,6 +72,10 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !sameOriginRequest(r) {
+		writeError(w, http.StatusForbidden, "invalid_origin", "cross-site login requests are not allowed")
+		return
+	}
 	configured, err := s.app.Auth.PasswordConfigured(r.Context())
 	if err != nil {
 		s.logger.Error("check password configuration", "error", err)

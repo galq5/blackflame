@@ -135,3 +135,17 @@ func TestConcurrentPasswordSetup(t *testing.T) {
 		t.Fatalf("winning password did not authenticate: %v", err)
 	}
 }
+
+func TestVerifyPasswordRejectsMalformedHashes(t *testing.T) {
+	for _, hash := range []string{
+		"",
+		"$argon2id$v=19$m=32768,t=3,p=2$c2FsdA$",
+		"$argon2id$v=19$m=0,t=3,p=2$c2FsdA$YWJj",
+		"$argon2id$v=19$m=32768,t=0,p=2$c2FsdA$YWJj",
+		"$argon2id$v=19$m=32768,t=3,p=0$c2FsdA$YWJj",
+	} {
+		if ok, err := VerifyPassword("anything", hash); err == nil || ok {
+			t.Fatalf("malformed hash %q was not rejected: ok=%v err=%v", hash, ok, err)
+		}
+	}
+}
