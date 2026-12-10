@@ -26,6 +26,7 @@ type flameApp struct {
 	Order       int
 	Public      bool
 	Description string
+	CategoryID  int64
 }
 
 type flameCategory struct {
@@ -108,22 +109,33 @@ func Import(ctx context.Context, target *sql.DB, flamePath string, replace bool)
 
 	result := Result{}
 	sectionByCategory := map[int64]int64{}
-	for index, category := range categories {
-		sectionID, err := ensureSectionWithVisibility(ctx, tx, boardID, category.Name, category.Public, category.Pinned, category.Order)
+	for _, category := range categories {
+		if category.Name == "" {
+			result.Skipped++
+			continue
+		}
+		sectionID, err := ensureCategorySection(ctx, tx, boardID, category.Name, category.Public, category.Pinned, category.Order)
 		if err != nil {
 			return Result{}, err
 		}
 		sectionByCategory[category.ID] = sectionID
 		result.Categories++
-		_ = index
 	}
 
 	for index, app := range apps {
+		if app.Name == "" {
+			result.Skipped++
+			continue
+		}
 		if !validURL(app.URL) {
 			result.Skipped++
 			continue
 		}
-		exists, err := itemExists(ctx, tx, appsSection, "app", app.Name, app.URL)
+		sectionID := appsSection
+		if mapped, ok := sectionByCategory[app.CategoryID]; ok {
+			sectionID = mapped
+		}
+		exists, err := itemExists(ctx, tx, sectionID, "app", app.Name, app.URL)
 		if err != nil {
 			return Result{}, err
 		}
@@ -136,7 +148,7 @@ func Import(ctx context.Context, target *sql.DB, flamePath string, replace bool)
 				board_id, section_id, kind, name, url, icon, description,
 				is_public, is_pinned, source, sort_order
 			) VALUES (?, ?, 'app', ?, ?, ?, ?, ?, ?, 'manual', ?)`,
-			boardID, appsSection, app.Name, app.URL, app.Icon, app.Description,
+			boardID, sectionID, app.Name, app.URL, app.Icon, app.Description,
 			boolInt(app.Public), boolInt(app.Pinned), orderValue(app.Order, index),
 		); err != nil {
 			return Result{}, fmt.Errorf("import app %q: %w", app.Name, err)
@@ -145,6 +157,10 @@ func Import(ctx context.Context, target *sql.DB, flamePath string, replace bool)
 	}
 
 	for index, bookmark := range bookmarks {
+		if bookmark.Name == "" {
+			result.Skipped++
+			continue
+		}
 		if !validURL(bookmark.URL) {
 			result.Skipped++
 			continue
@@ -181,10 +197,19 @@ func Import(ctx context.Context, target *sql.DB, flamePath string, replace bool)
 }
 
 func readApps(ctx context.Context, db *sql.DB) ([]flameApp, error) {
-	rows, err := db.QueryContext(ctx, `
+	categoryExpr := "0"
+	hasCategory, err := tableHasColumn(ctx, db, "apps", "categoryId")
+	if err != nil {
+		return nil, err
+	}
+	if hasCategory {
+		categoryExpr = "COALESCE(categoryId, 0)"
+	}
+	query := fmt.Sprintf(`
 		SELECT COALESCE(name, ''), COALESCE(url, ''), COALESCE(icon, ''), COALESCE(isPinned, 0),
-		       COALESCE(orderId, 0), COALESCE(isPublic, 1), COALESCE(description, '')
-		FROM apps`)
+		       COALESCE(orderId, 0), COALESCE(isPublic, 1), COALESCE(description, ''), %s
+		FROM apps`, categoryExpr)
+	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("read Flame apps: %w", err)
 	}
@@ -193,7 +218,7 @@ func readApps(ctx context.Context, db *sql.DB) ([]flameApp, error) {
 	for rows.Next() {
 		var app flameApp
 		var pinned, public int
-		if err := rows.Scan(&app.Name, &app.URL, &app.Icon, &pinned, &app.Order, &public, &app.Description); err != nil {
+		if err := rows.Scan(&app.Name, &app.URL, &app.Icon, &pinned, &app.Order, &public, &app.Description, &app.CategoryID); err != nil {
 			return nil, fmt.Errorf("scan Flame app: %w", err)
 		}
 		app.Pinned = pinned == 1
@@ -205,6 +230,34 @@ func readApps(ctx context.Context, db *sql.DB) ([]flameApp, error) {
 		apps = append(apps, app)
 	}
 	return apps, rows.Err()
+}
+
+func tableHasColumn(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return false, fmt.Errorf("inspect Flame table %s: %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			columnType string
+			notNull    int
+			defaultVal sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultVal, &primaryKey); err != nil {
+			return false, fmt.Errorf("inspect Flame table %s: %w", table, err)
+		}
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("inspect Flame table %s: %w", table, err)
+	}
+	return false, nil
 }
 
 func readCategories(ctx context.Context, db *sql.DB) ([]flameCategory, error) {
@@ -286,6 +339,32 @@ func ensureHomeBoard(ctx context.Context, tx *sql.Tx) (int64, error) {
 
 func ensureSection(ctx context.Context, tx *sql.Tx, boardID int64, name string) (int64, error) {
 	return ensureSectionWithVisibility(ctx, tx, boardID, name, true, false, 0)
+}
+
+// ensureCategorySection applies Flame category metadata even when a section
+// with the same name already exists (for example the default Apps/Bookmarks
+// sections created before the import).
+func ensureCategorySection(ctx context.Context, tx *sql.Tx, boardID int64, name string, public, pinned bool, order int) (int64, error) {
+	var id int64
+	err := tx.QueryRowContext(ctx, `SELECT id FROM sections WHERE board_id = ? AND name = ?`, boardID, name).Scan(&id)
+	if err == nil {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE sections SET is_public = ?, is_pinned = ?, sort_order = ?
+			WHERE id = ?`, boolInt(public), boolInt(pinned), order, id); err != nil {
+			return 0, fmt.Errorf("update category section %q: %w", name, err)
+		}
+		return id, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	result, err := tx.ExecContext(ctx, `
+		INSERT INTO sections(board_id, name, is_public, is_pinned, sort_order)
+		VALUES (?, ?, ?, ?, ?)`, boardID, name, boolInt(public), boolInt(pinned), order)
+	if err != nil {
+		return 0, fmt.Errorf("create section %q: %w", name, err)
+	}
+	return result.LastInsertId()
 }
 
 func ensureSectionWithVisibility(ctx context.Context, tx *sql.Tx, boardID int64, name string, public, pinned bool, order int) (int64, error) {

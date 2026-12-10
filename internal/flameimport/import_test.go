@@ -98,6 +98,74 @@ func TestValidURL(t *testing.T) {
 	}
 }
 
+func TestImportAppCategoryAndSectionMetadata(t *testing.T) {
+	flamePath := filepath.Join(t.TempDir(), "flame-category.sqlite")
+	flame, err := sql.Open("sqlite", flamePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer flame.Close()
+	statements := []string{
+		`CREATE TABLE apps (name TEXT, url TEXT, icon TEXT, categoryId INTEGER, isPinned INTEGER, orderId INTEGER, isPublic INTEGER, description TEXT)`,
+		`CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT, isPinned INTEGER, orderId INTEGER, isPublic INTEGER)`,
+		`CREATE TABLE bookmarks (name TEXT, url TEXT, categoryId INTEGER, icon TEXT, isPublic INTEGER, orderId INTEGER)`,
+		`INSERT INTO categories(id, name, isPinned, orderId, isPublic) VALUES (1, 'Apps', 1, 5, 0)`,
+		`INSERT INTO apps(name, url, icon, categoryId, isPinned, orderId, isPublic, description) VALUES ('Immich', 'https://photos.example.com', 'immich', 1, 1, 0, 0, 'Photos')`,
+		`INSERT INTO apps(name, url, icon, categoryId, isPinned, orderId, isPublic, description) VALUES ('', 'https://empty.example.com', '', 1, 0, 0, 1, '')`,
+	}
+	for _, statement := range statements {
+		if _, err := flame.Exec(statement); err != nil {
+			t.Fatalf("seed Flame database: %v", err)
+		}
+	}
+
+	target, err := store.OpenSQLite(filepath.Join(t.TempDir(), "blackflame.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	ctx := context.Background()
+	if err := store.Migrate(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureDefaults(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Import(ctx, target, flamePath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Apps != 1 || result.Skipped != 1 {
+		t.Fatalf("unexpected import result: %+v", result)
+	}
+	cfg, err := store.LoadConfig(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var appSection *config.Section
+	var appItem *config.Item
+	for bi := range cfg.Boards {
+		for si := range cfg.Boards[bi].Sections {
+			section := &cfg.Boards[bi].Sections[si]
+			for ii := range section.Items {
+				if section.Items[ii].Name == "Immich" {
+					appSection = section
+					appItem = &section.Items[ii]
+				}
+			}
+		}
+	}
+	if appSection == nil || appItem == nil {
+		t.Fatal("imported app missing")
+	}
+	if appSection.Name != "Apps" || appSection.IsPublic() || !appSection.Pinned || appSection.SortOrder != 5 {
+		t.Fatalf("category section metadata was not applied: %+v", appSection)
+	}
+	if appItem.IsPublic() || !appItem.Pinned {
+		t.Fatalf("app metadata was not preserved: %+v", appItem)
+	}
+}
+
 func TestConfigDefaults(t *testing.T) {
 	if config.CurrentVersion != 1 {
 		t.Fatal("unexpected config version")
