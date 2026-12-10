@@ -118,6 +118,7 @@ The frontend is plain HTML/CSS/ES modules under `internal/web/dist`, embedded wi
 - [Product requirements](PRODUCT.md)
 - [Architecture](ARCHITECTURE.md)
 - [Roadmap](ROADMAP.md)
+- [Releasing](docs/RELEASING.md)
 - [Discovery labels and annotations](docs/DISCOVERY.md)
 - [Optional integrations](docs/INTEGRATIONS.md)
 - [Helm chart](deploy/helm/blackflame/README.md)

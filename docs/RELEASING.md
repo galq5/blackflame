@@ -1,0 +1,88 @@
+# Releasing
+
+Releases are cut by pushing a semver tag:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The `Release` workflow then:
+
+- builds the binaries with GoReleaser and creates the GitHub release;
+- builds a multi-arch image (`amd64`, `arm64`, `arm/v7`) and pushes it to
+  GHCR and Docker Hub;
+- packages the Helm chart with the tag version and pushes it to GHCR as an
+  OCI artifact.
+
+The chart version and `appVersion` are taken from the tag, so `v0.1.0`
+publishes image tags `0.1.0` and chart version `0.1.0`.
+
+## One-time setup
+
+### Docker Hub
+
+1. Create a Docker Hub access token with read/write permissions.
+2. Add the repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`
+   (Settings → Secrets and variables → Actions).
+
+Images are published as `docker.io/<DOCKERHUB_USERNAME>/blackflame`.
+
+### GHCR
+
+The chart is published to
+`ghcr.io/<owner>/<repo>/charts/blackflame`. After the first release, make the
+`charts/blackflame` package public (package settings → Change visibility).
+The container image package must be public as well if users should pull it
+anonymously.
+
+### Artifact Hub
+
+Artifact Hub does not host charts; it indexes an existing Helm repository.
+After the first chart release:
+
+1. Sign in at <https://artifacthub.io>.
+2. Open the control panel and choose **Add repository**.
+3. Select **Helm charts** and use the OCI URL:
+   `oci://ghcr.io/<owner>/<repo>/charts/blackflame`.
+4. Save. Artifact Hub indexes the chart and picks up new versions
+   automatically.
+
+OCI repositories are registered one chart at a time. If you publish more
+charts, add a separate Artifact Hub repository for each.
+
+To earn the Verified Publisher badge, push an `artifacthub-repo.yml` file
+containing the repository ID from the Artifact Hub control panel to the
+special `artifacthub.io` tag:
+
+```sh
+oras push ghcr.io/<owner>/<repo>/charts/blackflame:artifacthub.io \
+  --config /dev/null:application/vnd.cncf.artifacthub.config.v1+yaml \
+  artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml
+```
+
+```yaml
+repositoryID: <id-from-artifact-hub>
+owners:
+  - name: <artifact-hub-username>
+    email: <artifact-hub-email>
+```
+
+## Installing a release
+
+```sh
+docker pull <DOCKERHUB_USERNAME>/blackflame:0.1.0
+
+helm install blackflame \
+  oci://ghcr.io/<owner>/<repo>/charts/blackflame \
+  --version 0.1.0
+```
+
+The chart defaults to the GHCR image. To use the Docker Hub image instead:
+
+```sh
+helm install blackflame \
+  oci://ghcr.io/<owner>/<repo>/charts/blackflame \
+  --version 0.1.0 \
+  --set image.repository=docker.io/<DOCKERHUB_USERNAME>/blackflame
+```
