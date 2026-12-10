@@ -1,11 +1,13 @@
 package icons
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +16,10 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/galq/blackflame/internal/config"
 )
 
 const maxIconBytes = 1 << 20 // 1 MiB
@@ -33,7 +38,14 @@ type Service struct {
 	client  *http.Client
 	baseURL string
 	logger  *slog.Logger
+
+	mu      sync.Mutex
+	allowed func(string) bool
+	missing map[string]time.Time
 }
+
+const missingIconTTL = 5 * time.Minute
+const maxMissingIcons = 4096
 
 func New(db *sql.DB, baseURL string, logger *slog.Logger) *Service {
 	return &Service{
@@ -41,7 +53,107 @@ func New(db *sql.DB, baseURL string, logger *slog.Logger) *Service {
 		client:  &http.Client{Timeout: 10 * time.Second},
 		baseURL: strings.TrimRight(baseURL, "/"),
 		logger:  logger,
+		missing: map[string]time.Time{},
 	}
+}
+
+// SetBaseURL updates the icon source when configuration is reloaded.
+func (s *Service) SetBaseURL(baseURL string) {
+	s.mu.Lock()
+	s.baseURL = strings.TrimRight(baseURL, "/")
+	s.missing = map[string]time.Time{}
+	s.mu.Unlock()
+}
+
+func (s *Service) currentBaseURL() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.baseURL
+}
+
+// SetAllowed restricts on-demand upstream fetches to icons that are actually
+// referenced by content (or present in the curated list). This prevents
+// unauthenticated clients from using /icons/{name} as an arbitrary upstream
+// fetcher and unbounded cache-filling primitive.
+func (s *Service) SetAllowed(allowed func(string) bool) {
+	s.mu.Lock()
+	s.allowed = allowed
+	s.mu.Unlock()
+}
+
+func (s *Service) isAllowed(name string) bool {
+	if name == "" {
+		return false
+	}
+	if _, ok := curatedSet()[name]; ok {
+		return true
+	}
+	s.mu.Lock()
+	allowed := s.allowed
+	s.mu.Unlock()
+	if allowed == nil {
+		return true
+	}
+	return allowed(name)
+}
+
+func (s *Service) recentlyMissing(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	expiry, ok := s.missing[name]
+	if !ok {
+		return false
+	}
+	if time.Now().After(expiry) {
+		delete(s.missing, name)
+		return false
+	}
+	return true
+}
+
+func (s *Service) markMissing(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.missing) >= maxMissingIcons {
+		now := time.Now()
+		for key, expiry := range s.missing {
+			if now.After(expiry) {
+				delete(s.missing, key)
+			}
+		}
+		if len(s.missing) >= maxMissingIcons {
+			return
+		}
+	}
+	s.missing[name] = time.Now().Add(missingIconTTL)
+}
+
+func (s *Service) clearMissing(name string) {
+	s.mu.Lock()
+	delete(s.missing, name)
+	s.mu.Unlock()
+}
+
+// Referenced reports whether an icon name is used by content. Branding logos
+// and item icons are included; the curated picker list is handled separately.
+func Referenced(cfg *config.Config, name string) bool {
+	name = strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(name), ".svg"), ".png")
+	if cfg == nil {
+		return false
+	}
+	if strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(cfg.Branding.Logo), ".svg"), ".png") == name {
+		return true
+	}
+	for _, board := range cfg.Boards {
+		for _, section := range board.Sections {
+			for _, item := range section.Items {
+				if strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(item.Icon), ".svg"), ".png") == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (s *Service) Get(ctx context.Context, name string) (Content, error) {
@@ -57,16 +169,24 @@ func (s *Service) Get(ctx context.Context, name string) (Content, error) {
 	if strings.HasPrefix(name, "custom-") {
 		return Content{}, sql.ErrNoRows
 	}
+	if !s.isAllowed(name) || s.recentlyMissing(name) {
+		return Content{}, sql.ErrNoRows
+	}
 
+	baseURL := s.currentBaseURL()
 	for _, ext := range []string{".svg", ".png"} {
-		url := s.baseURL + "/" + name + ext
+		url := baseURL + "/" + name + ext
 		content, err := s.fetch(ctx, name, url)
 		if err == nil {
+			s.clearMissing(name)
 			return content, nil
 		}
 		if !errors.Is(err, errNotFound) {
 			s.logger.Debug("icon fetch failed", "name", name, "url", url, "error", err)
 		}
+	}
+	if ctx.Err() == nil {
+		s.markMissing(name)
 	}
 	return Content{}, sql.ErrNoRows
 }
@@ -139,6 +259,13 @@ func (s *Service) fromDB(ctx context.Context, name string) (Content, error) {
 	if err != nil {
 		return Content{}, err
 	}
+	if content.ContentType == "image/svg+xml" {
+		sanitized, err := sanitizeSVG(data)
+		if err != nil {
+			return Content{}, err
+		}
+		data = sanitized
+	}
 	content.Name = name
 	content.Bytes = data
 	content.ETag = etag(data)
@@ -152,6 +279,7 @@ func (s *Service) fetch(ctx context.Context, name, rawURL string) (Content, erro
 	if err != nil {
 		return Content{}, err
 	}
+	req.Header.Set("User-Agent", "Blackflame/0.1")
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return Content{}, err
@@ -209,16 +337,91 @@ func (s *Service) store(ctx context.Context, name, contentType string, data []by
 }
 
 func sanitizeSVG(data []byte) ([]byte, error) {
-	lower := strings.ToLower(string(data))
-	for _, bad := range []string{
-		"<script", "javascript:", "<foreignobject", "<iframe", "<embed", "<object",
-		"onload=", "onerror=", "onclick=", "onmouseover=", "onfocus=",
-	} {
-		if strings.Contains(lower, bad) {
-			return nil, fmt.Errorf("unsafe SVG icon")
+	decoder := xml.NewDecoder(bytes.NewReader(data))
+	sawRoot := false
+	styleDepth := 0
+	for {
+		token, err := decoder.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("invalid SVG: %w", err)
+		}
+		switch value := token.(type) {
+		case xml.StartElement:
+			local := strings.ToLower(value.Name.Local)
+			if !sawRoot {
+				if local != "svg" {
+					return nil, fmt.Errorf("unsafe SVG: root element must be svg")
+				}
+				sawRoot = true
+			}
+			switch local {
+			case "script", "foreignobject", "iframe", "embed", "object", "handler", "listener":
+				return nil, fmt.Errorf("unsafe SVG: %s is not allowed", local)
+			case "style":
+				styleDepth++
+			}
+			for _, attr := range value.Attr {
+				name := strings.ToLower(attr.Name.Local)
+				if strings.HasPrefix(name, "on") {
+					return nil, fmt.Errorf("unsafe SVG: event attribute %s", name)
+				}
+				if name == "base" {
+					return nil, fmt.Errorf("unsafe SVG: xml:base is not allowed")
+				}
+				attrValue := strings.ToLower(strings.TrimSpace(attr.Value))
+				if name == "href" || name == "src" {
+					if strings.HasPrefix(attrValue, "javascript:") ||
+						strings.HasPrefix(attrValue, "vbscript:") ||
+						strings.HasPrefix(attrValue, "data:") ||
+						strings.HasPrefix(attrValue, "http://") ||
+						strings.HasPrefix(attrValue, "https://") ||
+						strings.HasPrefix(attrValue, "//") {
+						return nil, fmt.Errorf("unsafe SVG: dangerous %s value", name)
+					}
+				}
+				if dangerousCSS(attrValue) {
+					return nil, fmt.Errorf("unsafe SVG: dangerous attribute value")
+				}
+			}
+		case xml.EndElement:
+			if strings.EqualFold(value.Name.Local, "style") && styleDepth > 0 {
+				styleDepth--
+			}
+		case xml.CharData:
+			if styleDepth > 0 && dangerousCSS(strings.ToLower(string(value))) {
+				return nil, fmt.Errorf("unsafe SVG: dangerous stylesheet")
+			}
+		case xml.ProcInst:
+			if strings.Contains(strings.ToLower(value.Target), "stylesheet") {
+				return nil, fmt.Errorf("unsafe SVG: stylesheet processing instruction")
+			}
+		case xml.Directive:
+			if bytes.Contains(bytes.ToLower(value), []byte("<!entity")) {
+				return nil, fmt.Errorf("unsafe SVG: entity declarations are not allowed")
+			}
 		}
 	}
+	if !sawRoot {
+		return nil, fmt.Errorf("unsafe SVG: missing svg element")
+	}
 	return data, nil
+}
+
+func dangerousCSS(value string) bool {
+	compact := strings.ToLower(value)
+	compact = strings.NewReplacer(" ", "", "\t", "", "\n", "", "\r", "", "'", "", "\"", "").Replace(compact)
+	for _, marker := range []string{
+		"javascript:", "vbscript:", "expression(", "@import", "-moz-binding",
+		"behavior:", "url(http", "url(https", "url(//", "url(data:text/html",
+	} {
+		if strings.Contains(compact, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func etag(data []byte) string {
@@ -242,8 +445,24 @@ func filepathExt(name string) string {
 }
 
 // Curated names for the icon picker. Arbitrary dashboard-icons slugs are also
-// accepted by Get.
+// accepted by Get when content references them.
 func Curated() []string {
+	return curatedNames()
+}
+
+var curatedCache = sync.OnceValue(func() map[string]struct{} {
+	set := make(map[string]struct{}, len(curatedNames()))
+	for _, name := range curatedNames() {
+		set[name] = struct{}{}
+	}
+	return set
+})
+
+func curatedSet() map[string]struct{} {
+	return curatedCache()
+}
+
+func curatedNames() []string {
 	return []string{
 		"adguard-home", "audiobookshelf", "authentik", "caddy", "calibre-web",
 		"cloudflare", "deluge", "docker", "duplicati", "gitea",
