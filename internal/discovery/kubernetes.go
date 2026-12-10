@@ -23,6 +23,7 @@ import (
 const serviceAccountDir = "/var/run/secrets/kubernetes.io/serviceaccount"
 
 var errAPINotFound = errors.New("kubernetes API not found")
+var errForbidden = errors.New("kubernetes API forbidden")
 
 type k8sClient struct {
 	api    string
@@ -36,21 +37,34 @@ func discoverKubernetes(ctx context.Context, cfg config.KubernetesDiscovery) ([]
 		return nil, err
 	}
 	var items []config.DiscoveredItem
-	ingresses, err := client.listIngresses(ctx, cfg)
-	if err != nil && !errors.Is(err, errAPINotFound) {
-		return nil, err
+	ingresses, ingressErr := client.listIngresses(ctx, cfg)
+	if ingressErr != nil && !errors.Is(ingressErr, errAPINotFound) {
+		return nil, ingressErr
 	}
 	items = append(items, ingresses...)
 
-	routes, err := client.listHTTPRoutes(ctx, cfg)
-	if err != nil && !errors.Is(err, errAPINotFound) {
-		// Gateway API is optional. A missing CRD is fine; a permission error is
-		// reported because it usually means the RBAC manifest is incomplete.
-		if !isOptionalAPIError(err) {
-			return nil, err
+	routes, routesErr := client.listHTTPRoutes(ctx, cfg)
+	if errors.Is(ingressErr, errAPINotFound) && errors.Is(routesErr, errAPINotFound) {
+		return nil, fmt.Errorf("kubernetes ingress and HTTPRoute APIs are not available")
+	}
+	if routesErr != nil && !errors.Is(routesErr, errAPINotFound) {
+		// Gateway API is optional. A missing CRD is fine; a permission error
+		// is reported but must not discard the Ingress results already
+		// collected. With no items at all, fail rather than deleting existing
+		// discovered items based on an incomplete view.
+		if !isOptionalAPIError(routesErr) && !errors.Is(routesErr, errForbidden) {
+			return nil, routesErr
+		}
+		if len(items) == 0 {
+			return nil, routesErr
 		}
 	}
 	items = append(items, routes...)
+	if routesErr != nil && !errors.Is(routesErr, errAPINotFound) {
+		if isOptionalAPIError(routesErr) || errors.Is(routesErr, errForbidden) {
+			return items, &PartialError{Err: routesErr}
+		}
+	}
 	return items, nil
 }
 
@@ -132,7 +146,7 @@ func (c *k8sClient) get(ctx context.Context, path string, out any) error {
 	case http.StatusNotFound:
 		return errAPINotFound
 	case http.StatusForbidden:
-		return fmt.Errorf("kubernetes API forbidden for %s; check RBAC permissions", path)
+		return fmt.Errorf("%w for %s; check RBAC permissions", errForbidden, path)
 	case http.StatusUnauthorized:
 		return fmt.Errorf("kubernetes API rejected the service account token")
 	default:
@@ -152,6 +166,7 @@ func (c *k8sClient) listIngresses(ctx context.Context, cfg config.KubernetesDisc
 		namespaces = []string{""}
 	}
 	var items []config.DiscoveredItem
+	successfulLists := 0
 	for _, namespace := range namespaces {
 		path := "/apis/networking.k8s.io/v1/ingresses"
 		if namespace != "" {
@@ -167,6 +182,7 @@ func (c *k8sClient) listIngresses(ctx context.Context, cfg config.KubernetesDisc
 				}
 				return nil, err
 			}
+			successfulLists++
 			for _, ingress := range list.Items {
 				items = append(items, ingressItems(ingress, cfg.IngressClass)...)
 			}
@@ -175,6 +191,9 @@ func (c *k8sClient) listIngresses(ctx context.Context, cfg config.KubernetesDisc
 				break
 			}
 		}
+	}
+	if successfulLists == 0 {
+		return nil, errAPINotFound
 	}
 	return items, nil
 }
@@ -185,6 +204,7 @@ func (c *k8sClient) listHTTPRoutes(ctx context.Context, cfg config.KubernetesDis
 		namespaces = []string{""}
 	}
 	var items []config.DiscoveredItem
+	successfulLists := 0
 	for _, namespace := range namespaces {
 		path := "/apis/gateway.networking.k8s.io/v1/httproutes"
 		if namespace != "" {
@@ -200,6 +220,7 @@ func (c *k8sClient) listHTTPRoutes(ctx context.Context, cfg config.KubernetesDis
 				}
 				return nil, err
 			}
+			successfulLists++
 			for _, route := range list.Items {
 				items = append(items, httpRouteItems(route)...)
 			}
@@ -208,6 +229,9 @@ func (c *k8sClient) listHTTPRoutes(ctx context.Context, cfg config.KubernetesDis
 				break
 			}
 		}
+	}
+	if successfulLists == 0 {
+		return nil, errAPINotFound
 	}
 	return items, nil
 }
@@ -382,7 +406,7 @@ func httpRouteItems(route httpRoute) []config.DiscoveredItem {
 		}
 		items = append(items, config.DiscoveredItem{
 			Source:     config.SourceKubernetes,
-			ExternalID: route.Metadata.Namespace + "/" + route.Metadata.Name + ":" + strconv.Itoa(index),
+			ExternalID: "httproute:" + route.Metadata.Namespace + "/" + route.Metadata.Name + ":" + strconv.Itoa(index),
 			Name:       pick(names, index, route.Metadata.Name),
 			URL:        rawURL,
 			Icon:       pick(icons, index, "kubernetes"),

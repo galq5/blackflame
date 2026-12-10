@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/galq/blackflame/internal/config"
+	"github.com/galq/blackflame/internal/metrics"
 )
 
 func TestDiscoverDockerLabels(t *testing.T) {
@@ -138,5 +142,82 @@ func TestDiscoverKubernetesIngress(t *testing.T) {
 	}
 	if item.Source != config.SourceKubernetes {
 		t.Fatalf("unexpected source: %+v", item)
+	}
+}
+
+type captureSink struct {
+	calls int
+	items []config.DiscoveredItem
+}
+
+func (s *captureSink) UpsertDiscovered(_ context.Context, _ string, items []config.DiscoveredItem) error {
+	s.calls++
+	s.items = items
+	return nil
+}
+
+func TestFinishPreservesLastSuccessAndHandlesPartialErrors(t *testing.T) {
+	sink := &captureSink{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	manager := New(sink, logger, metrics.New(), func() *config.Config { return nil }, nil)
+
+	manager.finish(context.Background(), config.SourceDocker, []config.DiscoveredItem{{ExternalID: "one"}}, nil)
+	first := manager.Status().Docker
+	if first.LastSync.IsZero() || first.Count != 1 || first.Error != "" {
+		t.Fatalf("unexpected initial status: %+v", first)
+	}
+
+	manager.finish(context.Background(), config.SourceDocker, nil, errors.New("docker unavailable"))
+	failed := manager.Status().Docker
+	if failed.LastSync != first.LastSync || failed.Count != 1 || failed.Error == "" {
+		t.Fatalf("failed sync discarded the last successful state: %+v", failed)
+	}
+	if sink.calls != 1 {
+		t.Fatalf("failed sync should not upsert, calls=%d", sink.calls)
+	}
+
+	manager.finish(context.Background(), config.SourceDocker, []config.DiscoveredItem{
+		{ExternalID: "two"}, {ExternalID: "three"},
+	}, &PartialError{Err: errors.New("httproutes forbidden")})
+	partial := manager.Status().Docker
+	if partial.Count != 2 || partial.Error == "" || partial.LastSync.IsZero() {
+		t.Fatalf("partial sync did not persist items or report the error: %+v", partial)
+	}
+	if sink.calls != 2 {
+		t.Fatalf("partial sync should upsert items, calls=%d", sink.calls)
+	}
+}
+
+func TestHTTPRouteForbiddenKeepsIngressItems(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/apis/networking.k8s.io/v1/ingresses":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []any{map[string]any{
+					"metadata": map[string]any{
+						"name": "photos", "namespace": "media",
+						"annotations": map[string]string{"blackflame.dev/type": "application"},
+					},
+					"spec": map[string]any{"rules": []any{map[string]any{
+						"host": "photos.example.com",
+						"http": map[string]any{"paths": []any{map[string]any{"path": "/"}}},
+					}}},
+				}},
+			})
+		case "/apis/gateway.networking.k8s.io/v1/httproutes":
+			http.Error(w, "forbidden", http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	items, err := discoverKubernetes(context.Background(), config.KubernetesDiscovery{Enabled: true, API: server.URL})
+	var partial *PartialError
+	if !errors.As(err, &partial) {
+		t.Fatalf("expected a partial error, got %v", err)
+	}
+	if len(items) != 1 || items[0].Name != "photos" {
+		t.Fatalf("ingress items were discarded: %+v", items)
 	}
 }

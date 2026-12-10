@@ -53,6 +53,9 @@ services:
 Then set the Docker socket to `tcp://docker-socket-proxy:2375` in
 Settings → Discovery.
 
+Disabling a source removes its non-overridden discovered items from the
+dashboard. Items edited in UI mode are overrides and are preserved.
+
 ## Kubernetes annotations
 
 ```yaml
