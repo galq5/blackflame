@@ -3,7 +3,9 @@ package weather
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -27,20 +29,23 @@ type Data struct {
 }
 
 type Client struct {
-	http  *http.Client
-	mu    sync.Mutex
-	cache map[string]cacheEntry
+	http    *http.Client
+	baseURL string
+	mu      sync.Mutex
+	cache   map[string]cacheEntry
 }
 
 type cacheEntry struct {
 	data    Data
+	err     string
 	expires time.Time
 }
 
 func New() *Client {
 	return &Client{
-		http:  &http.Client{Timeout: 10 * time.Second},
-		cache: map[string]cacheEntry{},
+		http:    &http.Client{Timeout: 10 * time.Second},
+		baseURL: "https://api.open-meteo.com/v1/forecast",
+		cache:   map[string]cacheEntry{},
 	}
 }
 
@@ -49,9 +54,18 @@ func (c *Client) Get(ctx context.Context, latitude, longitude float64, units, lo
 		units = "metric"
 	}
 	key := fmt.Sprintf("%.4f|%.4f|%s|%s", latitude, longitude, units, strings.TrimSpace(location))
+	now := time.Now()
 	c.mu.Lock()
-	if entry, ok := c.cache[key]; ok && time.Now().Before(entry.expires) {
+	for cachedKey, entry := range c.cache {
+		if now.After(entry.expires) {
+			delete(c.cache, cachedKey)
+		}
+	}
+	if entry, ok := c.cache[key]; ok && now.Before(entry.expires) {
 		c.mu.Unlock()
+		if entry.err != "" {
+			return Data{}, errors.New(entry.err)
+		}
 		return entry.data, nil
 	}
 	c.mu.Unlock()
@@ -69,18 +83,18 @@ func (c *Client) Get(ctx context.Context, latitude, longitude float64, units, lo
 		query.Set("precipitation_unit", "inch")
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.open-meteo.com/v1/forecast?"+query.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"?"+query.Encode(), nil)
 	if err != nil {
 		return Data{}, err
 	}
 	req.Header.Set("User-Agent", "Blackflame/0.1")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return Data{}, fmt.Errorf("weather request: %w", err)
+		return c.cacheError(ctx, key, fmt.Errorf("weather request: %w", err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return Data{}, fmt.Errorf("weather service returned %d", resp.StatusCode)
+		return c.cacheError(ctx, key, fmt.Errorf("weather service returned %d", resp.StatusCode))
 	}
 	var payload struct {
 		Current struct {
@@ -97,8 +111,8 @@ func (c *Client) Get(ctx context.Context, latitude, longitude float64, units, lo
 			Temperature2mMin []float64 `json:"temperature_2m_min"`
 		} `json:"daily"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return Data{}, fmt.Errorf("decode weather: %w", err)
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
+		return c.cacheError(ctx, key, fmt.Errorf("decode weather: %w", err))
 	}
 	data := Data{
 		Location:    strings.TrimSpace(location),
@@ -122,4 +136,16 @@ func (c *Client) Get(ctx context.Context, latitude, longitude float64, units, lo
 	c.cache[key] = cacheEntry{data: data, expires: time.Now().Add(10 * time.Minute)}
 	c.mu.Unlock()
 	return data, nil
+}
+
+// cacheError records a short-lived failure so a broken upstream is not
+// hammered by every page load. Cancellation errors are not cached.
+func (c *Client) cacheError(ctx context.Context, key string, err error) (Data, error) {
+	if ctx.Err() != nil {
+		return Data{}, err
+	}
+	c.mu.Lock()
+	c.cache[key] = cacheEntry{err: err.Error(), expires: time.Now().Add(time.Minute)}
+	c.mu.Unlock()
+	return Data{}, err
 }

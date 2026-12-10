@@ -149,3 +149,20 @@ func TestRedactURLHidesSecrets(t *testing.T) {
 		t.Fatalf("non-sensitive URL was rewritten: %s", unchanged)
 	}
 }
+
+func TestTransportErrorRedactsSecrets(t *testing.T) {
+	client := newHTTPClient(false)
+	client.Timeout = 100 * time.Millisecond
+	var target any
+	secretURL := "http://127.0.0.1:1/admin/api.php?auth=supersecret&summaryRaw="
+	err := getJSON(context.Background(), client, secretURL, nil, &target)
+	if err == nil {
+		t.Fatal("expected a transport error")
+	}
+	if strings.Contains(err.Error(), "supersecret") {
+		t.Fatalf("transport error leaked a query secret: %v", err)
+	}
+	if !strings.Contains(err.Error(), "auth=REDACTED") {
+		t.Fatalf("expected redacted URL in error: %v", err)
+	}
+}

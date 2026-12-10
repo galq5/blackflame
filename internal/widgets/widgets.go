@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -201,7 +202,7 @@ func (m *Manager) card(ctx context.Context, job widgetJob) Card {
 	if err != nil {
 		ttl = 15 * time.Second
 	}
-	if encodeErr == nil {
+	if encodeErr == nil && ctx.Err() == nil {
 		m.store(job.widgetType, cacheEntry{
 			configKey: configKey,
 			data:      card.Data,
@@ -280,14 +281,14 @@ func redactURL(raw string) string {
 func getJSON(ctx context.Context, client *http.Client, url string, headers map[string]string, target any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return redactedError(err, url)
 	}
 	for key, value := range headers {
 		req.Header.Set(key, value)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return redactedError(err, url)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -298,4 +299,18 @@ func getJSON(ctx context.Context, client *http.Client, url string, headers map[s
 		return fmt.Errorf("decode %s: %w", redactURL(url), err)
 	}
 	return nil
+}
+
+// redactedError replaces the raw request URL in transport errors. Go's
+// url.Error includes the full URL (including query parameters), which is how
+// a Pi-hole v5 token could otherwise reach logs or the authenticated UI.
+func redactedError(err error, rawURL string) error {
+	if err == nil {
+		return nil
+	}
+	redacted := redactURL(rawURL)
+	if redacted == rawURL {
+		return err
+	}
+	return errors.New(strings.ReplaceAll(err.Error(), rawURL, redacted))
 }

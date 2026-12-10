@@ -48,14 +48,14 @@ func fetchPrometheus(ctx context.Context, cfg *config.PrometheusWidget) (any, er
 		endpoint := base + "/api/v1/query?" + values.Encode()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
-			return nil, err
+			return nil, redactedError(err, endpoint)
 		}
 		for key, value := range headers {
 			req.Header.Set(key, value)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, redactedError(err, endpoint)
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()

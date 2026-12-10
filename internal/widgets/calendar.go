@@ -29,11 +29,11 @@ func fetchCalendar(ctx context.Context, cfg *config.CalendarWidget) (any, error)
 	client := newHTTPClient(cfg.InsecureSkipVerify)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.URL, nil)
 	if err != nil {
-		return nil, err
+		return nil, redactedError(err, cfg.URL)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, redactedError(err, cfg.URL)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
