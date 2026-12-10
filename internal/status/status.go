@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/galq/blackflame/internal/config"
@@ -44,7 +45,7 @@ type Manager struct {
 }
 
 func New(db *sql.DB, hub *events.Hub, logger *slog.Logger, registry *metrics.Registry, provider func() *config.Config) *Manager {
-	return &Manager{
+	manager := &Manager{
 		db:       db,
 		hub:      hub,
 		logger:   logger,
@@ -52,7 +53,19 @@ func New(db *sql.DB, hub *events.Hub, logger *slog.Logger, registry *metrics.Reg
 		provider: provider,
 		client: &http.Client{
 			Transport: &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
+				Proxy: http.ProxyFromEnvironment,
+				DialContext: (&net.Dialer{
+					Control: func(_, address string, _ syscall.RawConn) error {
+						host, _, err := net.SplitHostPort(address)
+						if err != nil {
+							host = address
+						}
+						if blockedHost(host) {
+							return fmt.Errorf("connection to a blocked cloud metadata endpoint")
+						}
+						return nil
+					},
+				}).DialContext,
 				MaxIdleConns:          64,
 				MaxIdleConnsPerHost:   8,
 				IdleConnTimeout:       60 * time.Second,
@@ -71,6 +84,55 @@ func New(db *sql.DB, hub *events.Hub, logger *slog.Logger, registry *metrics.Reg
 		},
 		results:   map[string]Result{},
 		lastCheck: map[string]time.Time{},
+	}
+	manager.loadPersisted(context.Background())
+	return manager
+}
+
+// loadPersisted restores the last status snapshot so restarted instances keep
+// showing the last known state until the first new checks complete.
+func (m *Manager) loadPersisted(ctx context.Context) {
+	rows, err := m.db.QueryContext(ctx, `
+		SELECT item_key, up, status_code, latency_ms, cert_expiry, error, checked_at
+		FROM status_latest`)
+	if err != nil {
+		m.logger.Warn("load persisted status", "error", err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			key                   string
+			up                    int
+			statusCode, latencyMS sql.NullInt64
+			certExpiry, errText   sql.NullString
+			checkedAt             string
+		)
+		if err := rows.Scan(&key, &up, &statusCode, &latencyMS, &certExpiry, &errText, &checkedAt); err != nil {
+			m.logger.Warn("scan persisted status", "error", err)
+			continue
+		}
+		checked, err := time.Parse(time.RFC3339, checkedAt)
+		if err != nil {
+			continue
+		}
+		result := Result{
+			Key:        key,
+			Up:         up == 1,
+			StatusCode: int(statusCode.Int64),
+			LatencyMS:  latencyMS.Int64,
+			Error:      errText.String,
+			CheckedAt:  checked,
+		}
+		if certExpiry.Valid {
+			if expiry, err := time.Parse(time.RFC3339, certExpiry.String); err == nil {
+				result.CertExpiry = &expiry
+			}
+		}
+		m.results[key] = result
+	}
+	if err := rows.Err(); err != nil {
+		m.logger.Warn("iterate persisted status", "error", err)
 	}
 }
 
@@ -99,13 +161,16 @@ func (m *Manager) Results() map[string]Result {
 }
 
 func (m *Manager) ResultsFor(cfg *config.Config) map[string]Result {
-	if cfg == nil {
+	if cfg == nil || !cfg.Status.Enabled {
 		return map[string]Result{}
 	}
 	keys := map[string]struct{}{}
 	for _, board := range cfg.Boards {
 		for _, section := range board.Sections {
 			for _, item := range section.Items {
+				if !item.Checkable() {
+					continue
+				}
 				keys[item.Key(board.Slug)] = struct{}{}
 			}
 		}
@@ -147,14 +212,16 @@ func (m *Manager) checkDue(ctx context.Context) {
 		jitter  time.Duration
 	}
 	var targets []target
+	validKeys := map[string]struct{}{}
 	m.mu.Lock()
 	for _, board := range cfg.Boards {
 		for _, section := range board.Sections {
 			for _, item := range section.Items {
+				key := item.Key(board.Slug)
 				if !item.Checkable() {
 					continue
 				}
-				key := item.Key(board.Slug)
+				validKeys[key] = struct{}{}
 				if last, ok := m.lastCheck[key]; ok && now.Sub(last) < interval {
 					continue
 				}
@@ -166,6 +233,16 @@ func (m *Manager) checkDue(ctx context.Context) {
 					jitter:  time.Duration(len(targets)%10) * 500 * time.Millisecond,
 				})
 			}
+		}
+	}
+	for key := range m.results {
+		if _, ok := validKeys[key]; !ok {
+			delete(m.results, key)
+		}
+	}
+	for key := range m.lastCheck {
+		if _, ok := validKeys[key]; !ok {
+			delete(m.lastCheck, key)
 		}
 	}
 	m.mu.Unlock()
@@ -289,7 +366,17 @@ func blockedTarget(rawURL string) bool {
 	case "fd00:ec2::254":
 		return true
 	}
-	ip := net.ParseIP(host)
+	return blockedHost(host)
+}
+
+func blockedHost(host string) bool {
+	if index := strings.IndexByte(host, '%'); index >= 0 {
+		host = host[:index]
+	}
+	return blockedIP(net.ParseIP(host))
+}
+
+func blockedIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
