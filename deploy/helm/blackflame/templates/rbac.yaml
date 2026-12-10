@@ -1,4 +1,4 @@
-{{- if and .Values.rbac.create .Values.rbac.discovery -}}
+{{- if and .Values.rbac.create (or .Values.rbac.discovery .Values.rbac.widgets) -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -6,6 +6,7 @@ metadata:
   labels:
     {{- include "blackflame.labels" . | nindent 4 }}
 rules:
+  {{- if .Values.rbac.discovery }}
   - apiGroups:
       - networking.k8s.io
     resources:
@@ -20,6 +21,8 @@ rules:
     verbs:
       - get
       - list
+  {{- end }}
+  {{- if .Values.rbac.widgets }}
   - apiGroups:
       - ""
     resources:
@@ -28,6 +31,7 @@ rules:
     verbs:
       - get
       - list
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

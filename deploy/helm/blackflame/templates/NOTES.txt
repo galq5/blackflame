@@ -9,7 +9,14 @@ GitOps mode: content is read-only and loaded from {{ include "blackflame.configM
 {{- if .Values.ingress.enabled }}
 Open the dashboard at:
 {{- range .Values.ingress.hosts }}
-  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}
+{{- $host := .host }}
+{{- $scheme := "http" }}
+{{- range $.Values.ingress.tls }}
+{{- if .hosts }}
+{{- if has $host .hosts }}{{ $scheme = "https" }}{{ end }}
+{{- end }}
+{{- end }}
+  {{ $scheme }}://{{ $host }}
 {{- end }}
 {{- else }}
 Forward the service locally:
@@ -21,5 +28,7 @@ Set a password through the first-run setup screen, or provide one with:
   --set existingSecret=<secret-name>
 {{- end }}
 
+{{- if and .Values.rbac.create (or .Values.rbac.discovery .Values.rbac.widgets) }}
 If Kubernetes discovery is enabled, set discovery.kubernetes.enabled in the
 dashboard settings. The chart's read-only ClusterRole is already installed.
+{{- end }}

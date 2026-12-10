@@ -48,6 +48,20 @@ The chart installs a read-only ClusterRole by default (`rbac.create=true`,
 Settings → Discovery (UI mode) or in the YAML `discovery.kubernetes` block
 (GitOps mode).
 
+Set `rbac.widgets=false` if you do not use the Kubernetes widget; this removes
+the cluster-wide nodes/pods permissions.
+
+## Base path
+
+To mount the dashboard under a path, set `basePath`:
+
+```sh
+helm install blackflame deploy/helm/blackflame --set basePath=/blackflame
+```
+
+Health, readiness, and metrics remain available at `/healthz`, `/readyz`, and
+`/metrics` on the container port so probes and ServiceMonitors keep working.
+
 ## Ingress and SSE
 
 If you put the dashboard behind a reverse proxy, disable response buffering for

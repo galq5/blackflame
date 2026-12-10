@@ -23,7 +23,8 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH GOARM=${TARGETVARIANT#v} \
 
 FROM alpine:3.24.3
 
-RUN addgroup -S -g 1000 blackflame \
+RUN apk add --no-cache tzdata \
+    && addgroup -S -g 1000 blackflame \
     && adduser -S -D -H -u 1000 -G blackflame -h /data blackflame \
     && mkdir -p /data \
     && chown blackflame:blackflame /data

@@ -21,7 +21,7 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "blackflame.serviceAccountName" . }}
-      automountServiceAccountToken: {{ .Values.rbac.discovery }}
+      automountServiceAccountToken: {{ or .Values.rbac.discovery .Values.rbac.widgets }}
       securityContext:
         {{- toYaml .Values.securityContext | nindent 8 }}
       terminationGracePeriodSeconds: 20
@@ -37,6 +37,10 @@ spec:
             - /data
             - --listen
             - ":8080"
+            {{- if .Values.basePath }}
+            - --base-path
+            - {{ .Values.basePath | quote }}
+            {{- end }}
             {{- if eq .Values.mode "gitops" }}
             - --config
             - /config/blackflame.yaml

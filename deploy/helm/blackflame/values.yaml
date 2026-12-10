@@ -10,6 +10,10 @@ image:
 # gitops: YAML is authoritative and the browser is read-only.
 mode: ui
 
+# Public URL prefix when the dashboard is mounted under a path such as
+# /blackflame. Health and metrics endpoints stay at the root.
+basePath: ""
+
 # YAML content for gitops mode. Ignored in ui mode.
 config: ""
 existingConfigMap: ""
@@ -36,6 +40,9 @@ serviceAccount:
 rbac:
   create: true
   discovery: true
+  # The Kubernetes widget needs cluster-wide nodes/pods read access. Disable
+  # this if you only use Ingress/HTTPRoute discovery.
+  widgets: true
 
 service:
   type: ClusterIP
