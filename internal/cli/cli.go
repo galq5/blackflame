@@ -103,6 +103,12 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
+	dataFlagSet := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "data" {
+			dataFlagSet = true
+		}
+	})
 
 	// Keep the Go heap bounded by default. GOMEMLIMIT is a soft limit; users
 	// can override it explicitly for unusually large deployments.
@@ -114,6 +120,11 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
+	}
+	if mode == config.ModeGitOps && !dataFlagSet {
+		// GitOps runtime state is optional and documented as in-memory when
+		// --data is omitted. Do not silently create ./data in that case.
+		*dataDir = ""
 	}
 	logger := newLogger(*logLevel, *logFormat, stdout)
 	if mode == config.ModeGitOps && strings.TrimSpace(*configPath) == "" {
@@ -129,6 +140,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	defer stop()
 	ctx, cancel := context.WithCancel(signalCtx)
 	defer cancel()
+	var wg sync.WaitGroup
 
 	cfgStore, db, err := buildConfigStore(ctx, mode, *dataDir, *configPath)
 	if err != nil {
@@ -141,7 +153,9 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		for {
 			select {
 			case <-ctx.Done():
@@ -152,6 +166,12 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 				}
 			}
 		}
+	}()
+	// Ensure background goroutines stop before the config store and database
+	// are closed on every return path, including early startup failures.
+	defer func() {
+		cancel()
+		wg.Wait()
 	}()
 
 	envPassword, err := readPassword()
@@ -190,6 +210,11 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		Version: version.Get(),
 		Started: time.Now(),
 	}
+	app.Icons.SetAllowed(func(name string) bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return icons.Referenced(app.Config(ctx), name)
+	})
 
 	statusManager := status.New(db, hub, logger, registry, func() *config.Config {
 		return app.Config(context.Background())
@@ -205,8 +230,33 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	)
 	app.Discovery = discoveryManager
 
-	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		// Consume store notifications so GitOps/YAML reloads invalidate the
+		// decorated config cache and push a config event to open dashboards.
+		// The watcher must not call Store.Reload: the YAML store already
+		// reloads before signaling, and reloading again would signal forever.
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-cfgStore.Watch():
+				app.InvalidateConfig()
+				snapshot := cfgStore.Snapshot()
+				if snapshot.Config != nil {
+					app.Icons.SetBaseURL(snapshot.Config.Icons.Source)
+				}
+				if snapshot.Err != nil {
+					logger.Warn("config reload failed", "error", snapshot.Err)
+				}
+				hub.Publish("config", map[string]any{
+					"loadedAt": snapshot.LoadedAt,
+					"error":    snapshot.Err != nil,
+				})
+			}
+		}
+	}()
 	go func() {
 		defer wg.Done()
 		statusManager.Start(ctx)
@@ -285,10 +335,32 @@ func openDatabase(mode config.Mode, dataDir string) (*sql.DB, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, fmt.Errorf("--data is required in ui mode")
 	}
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create data directory: %w", err)
+	if info, err := os.Stat(dataDir); err == nil {
+		if !info.IsDir() {
+			return nil, fmt.Errorf("data path %s is not a directory", dataDir)
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			return nil, fmt.Errorf("create data directory: %w", err)
+		}
+		if err := os.Chmod(dataDir, 0o700); err != nil {
+			return nil, fmt.Errorf("secure data directory permissions: %w", err)
+		}
+	} else {
+		return nil, fmt.Errorf("inspect data directory: %w", err)
 	}
 	return store.OpenSQLite(filepath.Join(dataDir, "blackflame.db"))
+}
+
+func existingDatabasePath(dataDir string) (string, error) {
+	if strings.TrimSpace(dataDir) == "" {
+		return "", fmt.Errorf("--data is required")
+	}
+	path := filepath.Join(dataDir, "blackflame.db")
+	if _, err := os.Stat(path); err != nil {
+		return "", fmt.Errorf("database not found at %s: %w", path, err)
+	}
+	return path, nil
 }
 
 func readPassword() (string, error) {
@@ -401,7 +473,7 @@ func runImport(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		if err := os.WriteFile(*output, data, 0o644); err != nil {
+		if err := os.WriteFile(*output, data, 0o600); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
@@ -447,6 +519,10 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	ctx := context.Background()
+	if _, err := existingDatabasePath(*dataDir); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 	db, err := openDatabase(config.ModeUI, *dataDir)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -459,6 +535,10 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 	}
 	if _, err := db.ExecContext(ctx, `VACUUM INTO ?`, *output); err != nil {
 		fmt.Fprintln(stderr, fmt.Errorf("backup: %w", err))
+		return 1
+	}
+	if err := os.Chmod(*output, 0o600); err != nil {
+		fmt.Fprintln(stderr, fmt.Errorf("secure backup permissions: %w", err))
 		return 1
 	}
 	fmt.Fprintf(stdout, "backup written to %s\n", *output)
@@ -474,6 +554,10 @@ func runExport(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	ctx := context.Background()
+	if _, err := existingDatabasePath(*dataDir); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 	db, err := openDatabase(config.ModeUI, *dataDir)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -498,7 +582,7 @@ func runExport(args []string, stdout, stderr io.Writer) int {
 		_, _ = stdout.Write(data)
 		return 0
 	}
-	if err := os.WriteFile(*output, data, 0o644); err != nil {
+	if err := os.WriteFile(*output, data, 0o600); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}

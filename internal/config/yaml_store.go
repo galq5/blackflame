@@ -93,7 +93,10 @@ func (s *YAMLStore) watchLoop() {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
-	last := s.fileHash()
+	// Start with an empty hash so the first tick re-reads the file. This
+	// closes the race between the initial NewYAMLStore reload and the first
+	// hash observation, and ensures a transient read failure always retries.
+	last := ""
 	for {
 		select {
 		case <-s.done:
@@ -103,8 +106,20 @@ func (s *YAMLStore) watchLoop() {
 			if current == last {
 				continue
 			}
-			last = current
-			_ = s.Reload(context.Background())
+			if err := s.Reload(context.Background()); err != nil {
+				// Invalid content should not retry every tick (that would
+				// spam logs/events), but a file that changed during the
+				// failed read should be retried.
+				if after := s.fileHash(); after != current {
+					last = ""
+				} else {
+					last = current
+				}
+				continue
+			}
+			// Recompute after the successful read so a file that changed
+			// during Reload is picked up on the next tick.
+			last = s.fileHash()
 		}
 	}
 }

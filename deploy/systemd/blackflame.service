@@ -10,6 +10,7 @@ DynamicUser=yes
 StateDirectory=blackflame
 ConfigurationDirectory=blackflame
 ExecStart=/usr/local/bin/blackflame serve --mode ui --data /var/lib/blackflame --listen 127.0.0.1:8080
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=yes
