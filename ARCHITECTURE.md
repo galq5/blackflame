@@ -239,13 +239,13 @@ Validation rules:
 
 - `version` must be supported.
 - Unknown fields are rejected to catch typos.
-- IDs must be unique within a board; derived IDs must not collide.
+- IDs must be unique across the configuration; derived IDs must not collide.
 - URLs must be absolute `http` or `https` URLs, except internal app URLs that may use `http`.
 - Visibility and ordering values must be valid.
 - Secret-bearing widget config (later) must use `valueFrom` references.
 - Errors include file, line, and field where possible.
 
-Runtime flags are not content config: `--listen`, `--data`, `--config`, `--base-path`, `--external-url`, `--log-level`, `--metrics-listen`.
+Runtime flags are not content config: `--listen`, `--data`, `--config`, `--base-path`, `--log-level`, `--log-format`, `--shutdown-timeout`.
 
 ## 8. API
 
@@ -278,7 +278,8 @@ Runtime flags are not content config: `--listen`, `--data`, `--config`, `--base-
 | `POST/PATCH/DELETE /api/v1/boards/...` | Board management |
 | `POST/PATCH/DELETE /api/v1/sections/...` | Section management |
 | `POST/PATCH/DELETE /api/v1/items/...` | Item management |
-| `POST /api/v1/items/reorder` | Reorder within a section or board |
+| `POST /api/v1/reorder/items` | Reorder items within a section |
+| `POST /api/v1/reorder/sections` | Reorder sections within a board |
 | `POST /api/v1/import/flame` | Upload and import a Flame database |
 | `GET /api/v1/export` | Export current content as YAML |
 | `POST /api/v1/discovery/refresh` | Trigger discovery |
@@ -480,8 +481,8 @@ Source tables: `apps`, `categories`, and `bookmarks`.
 
 | Flame | Blackflame |
 |---|---|
-| `apps` | Items of kind `app` on the default board |
-| `categories` | Sections |
+| `apps` | Items of kind `app`, placed in the mapped category section when `categoryId` exists; otherwise the default `Apps` section |
+| `categories` | Sections, including visibility, pinned state, and order |
 | `bookmarks` | Items of kind `bookmark`, linked to the mapped section |
 
 Preserve `isPinned`, `orderId`, `isPublic`, `description`, and icon names. The import runs in a transaction, supports replace/merge, and is idempotent by URL/name where possible. Test fixtures cover Flame v2.x schema variations. Theme, search, and weather settings are configured after import; Flame's `config.json` is not part of the database import.
@@ -549,6 +550,7 @@ UI path: upload `db.sqlite`, choose replace/merge, import, and show a summary.
 - `/healthz`: process alive.
 - `/readyz`: config loaded, DB reachable, migrations complete.
 - `/metrics`: Prometheus metrics.
+- Operational endpoints remain at the server root when `--base-path` is used so container and Kubernetes probes do not need to know the public prefix.
 - Optional pprof only on a localhost/debug listener, disabled by default.
 - Build info: version, commit, build date, Go version.
 
