@@ -65,6 +65,8 @@ func (c *Config) Validate() error {
 	}
 
 	boardSlugs := map[string]int{}
+	explicitIDs := map[int64]string{}
+	itemKeys := map[string]string{}
 	for bi := range c.Boards {
 		board := &c.Boards[bi]
 		field := fmt.Sprintf("boards[%d]", bi)
@@ -82,7 +84,6 @@ func (c *Config) Validate() error {
 		}
 
 		sectionNames := map[string]int{}
-		itemKeys := map[string]string{}
 		for si := range board.Sections {
 			section := &board.Sections[si]
 			sfield := fmt.Sprintf("%s.sections[%d]", field, si)
@@ -113,6 +114,12 @@ func (c *Config) Validate() error {
 				}
 				if item.ID < 0 {
 					add(ifield+".id", "must not be negative")
+				} else if item.ID > 0 {
+					if previous, ok := explicitIDs[item.ID]; ok {
+						add(ifield+".id", fmt.Sprintf("duplicates explicit item id %d (also used by %s)", item.ID, previous))
+					} else {
+						explicitIDs[item.ID] = ifield
+					}
 				}
 				key := item.Key(board.Slug)
 				if previous, ok := itemKeys[key]; ok {
@@ -220,6 +227,13 @@ func slugify(value string) string {
 		switch {
 		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
 			b.WriteRune(r)
+			lastDash = false
+		case r >= 128:
+			// Preserve non-ASCII names distinctly. The underscore is not
+			// emitted for ASCII names, so this cannot collide with a literal
+			// "u<hex>" name.
+			b.WriteString("_u")
+			b.WriteString(strconv.FormatInt(int64(r), 16))
 			lastDash = false
 		case r == ' ' || r == '-' || r == '_' || r == '.' || r == '/':
 			if !lastDash && b.Len() > 0 {

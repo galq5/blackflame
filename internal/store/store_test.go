@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -208,6 +209,25 @@ func TestMergeDiscoveredDoesNotMutateBase(t *testing.T) {
 	}
 }
 
+func TestMergeDiscoveredSkipsDuplicateKeys(t *testing.T) {
+	base := config.Default()
+	base.Boards = []config.Board{{Slug: "discovered", Name: "Discovered", Sections: []config.Section{{
+		Name: "Docker",
+		Items: []config.Item{{
+			Name: "Existing", URL: "https://d.example", Group: "Docker",
+			Source: config.SourceDocker, ExternalID: "abc:0",
+		}},
+	}}}}
+	merged := MergeDiscovered(base, []config.Item{{
+		Name: "Runtime", URL: "https://d.example", Group: "Docker",
+		Source: config.SourceDocker, ExternalID: "abc:0",
+	}})
+	items := merged.Boards[0].Sections[0].Items
+	if len(items) != 1 || items[0].Name != "Existing" {
+		t.Fatalf("duplicate runtime item was appended: %+v", items)
+	}
+}
+
 func TestDeleteBoardGuards(t *testing.T) {
 	db, cleanup := testDB(t)
 	defer cleanup()
@@ -356,5 +376,48 @@ func TestLoadDiscoveredItemsKeepsItemConfig(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("discovered item missing from LoadDiscoveredItems")
+	}
+}
+
+func TestDiscoveryCleanupWithNoItemsDoesNotCreateBoard(t *testing.T) {
+	db, cleanup := testDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `DELETE FROM boards`); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpsertDiscovered(ctx, db, config.SourceDocker, nil); err != nil {
+		t.Fatal(err)
+	}
+	var boards int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM boards`).Scan(&boards); err != nil {
+		t.Fatal(err)
+	}
+	if boards != 0 {
+		t.Fatalf("discovery cleanup created %d board(s)", boards)
+	}
+}
+
+func TestSQLiteFilesAreOwnerOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "permissions.db")
+	db, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{path, path + "-wal", path + "-shm"} {
+		info, err := os.Stat(file)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s permissions are %o", file, info.Mode().Perm())
+		}
 	}
 }

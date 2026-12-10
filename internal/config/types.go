@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -112,7 +113,7 @@ type KubernetesDiscovery struct {
 }
 
 type Icons struct {
-	Source string `yaml:"source,omitempty" json:"source"`
+	Source string `yaml:"source" json:"source"`
 }
 
 type Board struct {
@@ -196,10 +197,15 @@ func (i Item) Key(boardSlug string) string {
 }
 
 func (i Item) Checkable() bool {
-	if !i.IsCheckEnabled() || i.Hidden {
+	if !i.IsCheckEnabled() || i.Hidden || i.Kind != "app" {
 		return false
 	}
-	return i.Kind == "app" && (strings.HasPrefix(i.URL, "http://") || strings.HasPrefix(i.URL, "https://"))
+	parsed, err := url.Parse(strings.TrimSpace(i.URL))
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	return (scheme == "http" || scheme == "https") && parsed.Host != ""
 }
 
 func Default() *Config {

@@ -60,6 +60,28 @@ func TestValidateRejectsBadURLAndDuplicateSlugs(t *testing.T) {
 	}
 }
 
+func TestNonLatinItemKeysAreDistinct(t *testing.T) {
+	cfg := Default()
+	cfg.Boards = []Board{{Slug: "home", Name: "Home", Sections: []Section{{Name: "Apps", Items: []Item{
+		{Kind: "app", Name: "日本語", URL: "https://one.example"},
+		{Kind: "app", Name: "中文", URL: "https://two.example"},
+	}}}}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("distinct non-Latin names should not collide: %v", err)
+	}
+}
+
+func TestValidateRejectsDuplicateExplicitItemIDsAcrossBoards(t *testing.T) {
+	cfg := Default()
+	cfg.Boards = []Board{
+		{Slug: "one", Name: "One", Sections: []Section{{Name: "Apps", Items: []Item{{ID: 7, Kind: "app", Name: "A", URL: "https://a.example"}}}}},
+		{Slug: "two", Name: "Two", Sections: []Section{{Name: "Apps", Items: []Item{{ID: 7, Kind: "app", Name: "B", URL: "https://b.example"}}}}},
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "explicit item id") {
+		t.Fatalf("expected a duplicate explicit id error, got %v", err)
+	}
+}
+
 func TestPublicSnapshotFiltersPrivateContent(t *testing.T) {
 	cfg := Default()
 	cfg.Boards = []Board{

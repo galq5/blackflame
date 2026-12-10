@@ -9,8 +9,9 @@ import (
 )
 
 var (
-	ErrLastBoard = errors.New("cannot delete the last board")
-	ErrNotFound  = errors.New("not found")
+	ErrLastBoard    = errors.New("cannot delete the last board")
+	ErrNotFound     = errors.New("not found")
+	ErrInvalidInput = errors.New("invalid input")
 )
 
 type ItemInput struct {
@@ -80,6 +81,9 @@ func DeleteBoard(ctx context.Context, db *sql.DB, id int64) error {
 }
 
 func CreateSection(ctx context.Context, db *sql.DB, boardID int64, name string, public, pinned bool) (int64, error) {
+	if err := requireBoard(ctx, db, boardID); err != nil {
+		return 0, err
+	}
 	result, err := db.ExecContext(ctx, `
 		INSERT INTO sections(board_id, name, is_public, is_pinned, sort_order)
 		VALUES (?, ?, ?, ?, COALESCE((SELECT MAX(sort_order) FROM sections WHERE board_id = ?), -1) + 1)`,
@@ -170,7 +174,18 @@ func requireSectionBoard(ctx context.Context, db *sql.DB, sectionID, boardID int
 		return fmt.Errorf("check section board: %w", err)
 	}
 	if exists != 1 {
-		return fmt.Errorf("section %d does not belong to board %d", sectionID, boardID)
+		return fmt.Errorf("%w: section %d does not belong to board %d", ErrInvalidInput, sectionID, boardID)
+	}
+	return nil
+}
+
+func requireBoard(ctx context.Context, db *sql.DB, boardID int64) error {
+	var exists int
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM boards WHERE id = ?)`, boardID).Scan(&exists); err != nil {
+		return fmt.Errorf("check board: %w", err)
+	}
+	if exists != 1 {
+		return fmt.Errorf("%w: board %d does not exist", ErrInvalidInput, boardID)
 	}
 	return nil
 }
@@ -205,7 +220,7 @@ func reorderSiblings(ctx context.Context, db *sql.DB, parentID int64, ids []int6
 	seen := make(map[int64]struct{}, len(ids))
 	for index, id := range ids {
 		if _, duplicate := seen[id]; duplicate {
-			return fmt.Errorf("duplicate reorder ID %d", id)
+			return fmt.Errorf("%w: duplicate reorder ID %d", ErrInvalidInput, id)
 		}
 		seen[id] = struct{}{}
 		result, err := tx.ExecContext(ctx, updateSQL, index, id, parentID)
@@ -213,7 +228,7 @@ func reorderSiblings(ctx context.Context, db *sql.DB, parentID int64, ids []int6
 			return fmt.Errorf("reorder record %d: %w", id, err)
 		}
 		if err := requireAffected(result); err != nil {
-			return fmt.Errorf("reorder record %d in parent %d: %w", id, parentID, err)
+			return fmt.Errorf("%w: reorder record %d does not belong to parent %d", ErrInvalidInput, id, parentID)
 		}
 	}
 
@@ -222,7 +237,7 @@ func reorderSiblings(ctx context.Context, db *sql.DB, parentID int64, ids []int6
 		return fmt.Errorf("count reorder siblings: %w", err)
 	}
 	if count != len(ids) {
-		return fmt.Errorf("reorder requires all %d siblings, got %d", count, len(ids))
+		return fmt.Errorf("%w: reorder requires all %d siblings, got %d", ErrInvalidInput, count, len(ids))
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit reorder: %w", err)

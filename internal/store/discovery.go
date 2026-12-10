@@ -20,15 +20,17 @@ func UpsertDiscovered(ctx context.Context, db *sql.DB, source string, items []co
 	}
 	defer tx.Rollback()
 
-	boardID, err := ensureHomeBoard(ctx, tx)
-	if err != nil {
-		return err
-	}
-
+	var boardID int64
 	seen := make([]string, 0, len(items))
 	for _, item := range items {
 		if item.ExternalID == "" || item.URL == "" {
 			continue
+		}
+		if boardID == 0 {
+			boardID, err = ensureHomeBoard(ctx, tx)
+			if err != nil {
+				return err
+			}
 		}
 		group := strings.TrimSpace(item.Group)
 		if group == "" {
@@ -252,7 +254,20 @@ func MergeDiscovered(base *config.Config, items []config.Item) *config.Config {
 	}
 	out.Boards[boardIndex] = board
 
+	existingKeys := map[string]struct{}{}
+	for _, existingBoard := range out.Boards {
+		for _, section := range existingBoard.Sections {
+			for _, item := range section.Items {
+				existingKeys[item.Key(existingBoard.Slug)] = struct{}{}
+			}
+		}
+	}
+
 	for _, item := range items {
+		key := item.Key(board.Slug)
+		if _, exists := existingKeys[key]; exists {
+			continue
+		}
 		group := strings.TrimSpace(item.Group)
 		if group == "" {
 			group = "Discovered"
@@ -272,6 +287,7 @@ func MergeDiscovered(base *config.Config, items []config.Item) *config.Config {
 			sectionIndex = len(board.Sections) - 1
 		}
 		board.Sections[sectionIndex].Items = append(board.Sections[sectionIndex].Items, item)
+		existingKeys[key] = struct{}{}
 	}
 	out.Boards[boardIndex] = board
 	return &out

@@ -33,7 +33,7 @@ func OpenSQLite(path string) (*sql.DB, error) {
 	if path == ":memory:" {
 		dsn = "file:blackflame?mode=memory&cache=shared&" + pragmas
 	} else {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return nil, fmt.Errorf("create database directory: %w", err)
 		}
 		separator := "?"
@@ -66,6 +66,14 @@ func OpenSQLite(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
+	if path != ":memory:" {
+		// The database contains password hashes, session tokens, and private
+		// content; do not rely on the process umask for its permissions.
+		if err := os.Chmod(path, 0o600); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("secure database permissions: %w", err)
+		}
+	}
 	return db, nil
 }
 
@@ -76,6 +84,43 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	}
 	if err := goose.UpContext(ctx, db, "migrations"); err != nil {
 		return fmt.Errorf("run migrations: %w", err)
+	}
+	return secureDatabaseFiles(ctx, db)
+}
+
+// secureDatabaseFiles tightens the main database and SQLite WAL/SHM sidecar
+// permissions. Sidecars are created lazily by SQLite, so this must run after
+// migrations have performed the first write.
+func secureDatabaseFiles(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA database_list`)
+	if err != nil {
+		return fmt.Errorf("inspect database files: %w", err)
+	}
+	defer rows.Close()
+	var mainPath string
+	for rows.Next() {
+		var seq int
+		var name, file string
+		if err := rows.Scan(&seq, &name, &file); err != nil {
+			return fmt.Errorf("inspect database files: %w", err)
+		}
+		if name == "main" {
+			mainPath = file
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("inspect database files: %w", err)
+	}
+	if mainPath == "" {
+		return nil
+	}
+	for _, path := range []string{mainPath, mainPath + "-wal", mainPath + "-shm"} {
+		if err := os.Chmod(path, 0o600); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("secure database file %s: %w", path, err)
+		}
 	}
 	return nil
 }
