@@ -1,11 +1,15 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestLoadYAMLValid(t *testing.T) {
@@ -30,6 +34,55 @@ boards:
 	}
 	if got := cfg.Boards[0].Sections[0].Items[0].Key("home"); got != "yaml:home:app:immich" {
 		t.Fatalf("unexpected key %q", got)
+	}
+}
+
+func TestYAMLRoundTripPreservesEmptiedSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		providers []SearchProvider
+	}{
+		{name: "empty providers", providers: []SearchProvider{}},
+		{name: "nil providers", providers: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.Layout = Layout{
+				ShowHero:    false,
+				ShowSearch:  false,
+				ShowClock:   false,
+				ShowWeather: false,
+			}
+			cfg.Search.Providers = tc.providers
+
+			data, err := yaml.Marshal(cfg)
+			if err != nil {
+				t.Fatalf("yaml.Marshal: %v", err)
+			}
+			loaded, err := LoadYAML(bytes.NewReader(data))
+			if err != nil {
+				t.Fatalf("LoadYAML: %v\n%s", err, data)
+			}
+			if len(loaded.Search.Providers) != 0 {
+				t.Fatalf("emptied search providers were resurrected: %+v", loaded.Search.Providers)
+			}
+			if loaded.Layout != (Layout{}) {
+				t.Fatalf("all-false layout was resurrected: %+v", loaded.Layout)
+			}
+		})
+	}
+}
+
+func TestLoadYAMLOmittedSettingsKeepDefaults(t *testing.T) {
+	cfg, err := LoadYAML(strings.NewReader("version: 1\nboards: []\n"))
+	if err != nil {
+		t.Fatalf("LoadYAML: %v", err)
+	}
+	if !reflect.DeepEqual(cfg.Search, DefaultSearch()) {
+		t.Fatalf("search defaults were not applied: %+v", cfg.Search)
+	}
+	if cfg.Layout != Default().Layout {
+		t.Fatalf("layout defaults were not applied: %+v", cfg.Layout)
 	}
 }
 

@@ -32,9 +32,9 @@ type Config struct {
 	Version   int       `yaml:"version" json:"version"`
 	Branding  Branding  `yaml:"branding,omitempty" json:"branding"`
 	Theme     Theme     `yaml:"theme,omitempty" json:"theme"`
-	Layout    Layout    `yaml:"layout,omitempty" json:"layout"`
+	Layout    Layout    `yaml:"layout" json:"layout"`
 	Widgets   Widgets   `yaml:"widgets,omitempty" json:"widgets"`
-	Search    Search    `yaml:"search,omitempty" json:"search"`
+	Search    Search    `yaml:"search" json:"search"`
 	Weather   Weather   `yaml:"weather,omitempty" json:"weather"`
 	Status    Status    `yaml:"status,omitempty" json:"status"`
 	Discovery Discovery `yaml:"discovery,omitempty" json:"discovery"`
