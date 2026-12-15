@@ -74,27 +74,43 @@ func (s *Service) currentBaseURL() string {
 // SetAllowed restricts on-demand upstream fetches to icons that are actually
 // referenced by content (or present in the curated list). This prevents
 // unauthenticated clients from using /icons/{name} as an arbitrary upstream
-// fetcher and unbounded cache-filling primitive.
+// fetcher and unbounded cache-filling primitive. It is the default predicate
+// for Get and ServeHTTP; server requests use GetFor/ServeHTTPFor with
+// per-request visibility.
 func (s *Service) SetAllowed(allowed func(string) bool) {
 	s.mu.Lock()
 	s.allowed = allowed
 	s.mu.Unlock()
 }
 
-func (s *Service) isAllowed(name string) bool {
+func (s *Service) allowedCallback() func(string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.allowed
+}
+
+func isAllowedBy(name string, allowed func(string) bool) bool {
 	if name == "" {
 		return false
 	}
 	if _, ok := curatedSet()[name]; ok {
 		return true
 	}
-	s.mu.Lock()
-	allowed := s.allowed
-	s.mu.Unlock()
 	if allowed == nil {
-		return true
+		return false
 	}
 	return allowed(name)
+}
+
+// Access describes which icons a request may resolve. Config should contain
+// only the content visible to the requester (for anonymous requests, a public
+// snapshot); curated icons and icons referenced by Config are available.
+// Admin requests may additionally read already-cached or uploaded icons that
+// are not currently referenced, while upstream fetches remain restricted to
+// referenced icons.
+type Access struct {
+	Config *config.Config
+	Admin  bool
 }
 
 func (s *Service) recentlyMissing(name string) bool {
@@ -157,9 +173,28 @@ func Referenced(cfg *config.Config, name string) bool {
 }
 
 func (s *Service) Get(ctx context.Context, name string) (Content, error) {
+	return s.get(ctx, name, s.allowedCallback(), false)
+}
+
+// GetFor resolves an icon for a request with the given visibility. Cached and
+// custom database icons are only served when they are curated or referenced
+// by the visible config, unless the caller is an authenticated administrator.
+func (s *Service) GetFor(ctx context.Context, name string, access Access) (Content, error) {
+	var allowed func(string) bool
+	if access.Config != nil {
+		allowed = func(name string) bool { return Referenced(access.Config, name) }
+	}
+	return s.get(ctx, name, allowed, access.Admin)
+}
+
+func (s *Service) get(ctx context.Context, name string, allowed func(string) bool, trusted bool) (Content, error) {
 	name = strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(name), ".svg"), ".png")
 	if !iconNameRE.MatchString(name) {
 		return Content{}, fmt.Errorf("invalid icon name")
+	}
+	permitted := isAllowedBy(name, allowed)
+	if !permitted && !trusted {
+		return Content{}, sql.ErrNoRows
 	}
 	if content, err := s.fromDB(ctx, name); err == nil {
 		return content, nil
@@ -169,7 +204,7 @@ func (s *Service) Get(ctx context.Context, name string) (Content, error) {
 	if strings.HasPrefix(name, "custom-") {
 		return Content{}, sql.ErrNoRows
 	}
-	if !s.isAllowed(name) || s.recentlyMissing(name) {
+	if !permitted || s.recentlyMissing(name) {
 		return Content{}, sql.ErrNoRows
 	}
 
@@ -234,8 +269,22 @@ func (s *Service) Upload(ctx context.Context, filename string, r io.Reader) (str
 }
 
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.serveHTTP(w, r, func(ctx context.Context, name string) (Content, error) {
+		return s.Get(ctx, name)
+	})
+}
+
+// ServeHTTPFor serves /icons/{name} with the visibility of the requesting
+// viewer.
+func (s *Service) ServeHTTPFor(w http.ResponseWriter, r *http.Request, access Access) {
+	s.serveHTTP(w, r, func(ctx context.Context, name string) (Content, error) {
+		return s.GetFor(ctx, name, access)
+	})
+}
+
+func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request, get func(context.Context, string) (Content, error)) {
 	name := r.PathValue("name")
-	content, err := s.Get(r.Context(), name)
+	content, err := get(r.Context(), name)
 	if err != nil {
 		http.NotFound(w, r)
 		return

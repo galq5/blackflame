@@ -215,7 +215,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/widgets", s.handleWidgets)
 	mux.HandleFunc("GET /api/v1/icons", s.handleIconList)
 	mux.HandleFunc("POST /api/v1/icons", s.handleIconUpload)
-	mux.HandleFunc("GET /icons/{name}", s.app.Icons.ServeHTTP)
+	mux.HandleFunc("GET /icons/{name}", s.handleIcon)
 
 	mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
 	mux.HandleFunc("POST /api/v1/auth/setup", s.handleSetup)

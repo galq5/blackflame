@@ -347,6 +347,16 @@ func (s *Server) handleWidgets(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleIcon(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	authenticated := s.sessionFromRequest(ctx, r) != nil
+	cfg := s.app.Config(ctx)
+	if !authenticated && cfg != nil {
+		cfg = cfg.PublicSnapshot()
+	}
+	s.app.Icons.ServeHTTPFor(w, r, icons.Access{Config: cfg, Admin: authenticated})
+}
+
 func (s *Server) handleIconList(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"icons": icons.Curated()})
 }

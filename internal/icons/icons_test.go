@@ -118,3 +118,74 @@ func TestGetOnlyFetchesAllowedIcons(t *testing.T) {
 		t.Fatalf("cached icon triggered another upstream request")
 	}
 }
+
+func TestGetForRespectsVisibleConfigEvenWithCachedIcons(t *testing.T) {
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "image/svg+xml")
+		_, _ = io.WriteString(w, `<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0h1v1z"/></svg>`)
+	}))
+	defer upstream.Close()
+
+	db, err := store.OpenSQLite(filepath.Join(t.TempDir(), "icons.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	service := New(db, upstream.URL, logger)
+	ctx := context.Background()
+	const svg = `<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0h1v1z"/></svg>`
+	if err := service.store(ctx, "cached-secret", "image/svg+xml", []byte(svg), "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Boards = []config.Board{
+		{
+			Slug: "public", Name: "Public",
+			Sections: []config.Section{{Name: "Apps", Items: []config.Item{
+				{Kind: "app", Name: "Public", URL: "https://public.example", Icon: "public-icon"},
+				{Kind: "app", Name: "Private", URL: "https://private.example", Icon: "private-icon", Public: config.Bool(false)},
+			}}},
+		},
+		{Slug: "secret", Name: "Secret", Public: config.Bool(false), Sections: []config.Section{{Name: "Apps", Items: []config.Item{
+			{Kind: "app", Name: "Secret", URL: "https://secret.example", Icon: "board-secret-icon"},
+		}}}},
+	}
+	anonymous := Access{Config: cfg.PublicSnapshot()}
+
+	if _, err := service.GetFor(ctx, "private-icon", anonymous); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("anonymous private icon returned %v", err)
+	}
+	if _, err := service.GetFor(ctx, "board-secret-icon", anonymous); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("anonymous private-board icon returned %v", err)
+	}
+	if _, err := service.GetFor(ctx, "cached-secret", anonymous); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("anonymous cached secret icon returned %v", err)
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("anonymous requests reached upstream %d times", requests.Load())
+	}
+
+	if _, err := service.GetFor(ctx, "public-icon", anonymous); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("public icon was not fetched once: %d", requests.Load())
+	}
+
+	if _, err := service.GetFor(ctx, "private-icon", Access{Config: cfg, Admin: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.GetFor(ctx, "cached-secret", anonymous); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("anonymous read newly cached private icon: %v", err)
+	}
+	if _, err := service.GetFor(ctx, "cached-secret", Access{Config: cfg, Admin: true}); err != nil {
+		t.Fatal(err)
+	}
+}

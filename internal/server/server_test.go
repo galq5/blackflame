@@ -1274,3 +1274,132 @@ func TestLogoutAllInvalidatesEverySession(t *testing.T) {
 		t.Fatalf("new session after logout-all returned %d", check.StatusCode)
 	}
 }
+
+func TestIconVisibilityFiltersPrivateAndCustomIcons(t *testing.T) {
+	app, cleanup := testApp(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	const svg = `<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0h1v1z"/></svg>`
+	var hitsMu sync.Mutex
+	hits := map[string]int{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), ".svg")
+		hitsMu.Lock()
+		hits[name]++
+		hitsMu.Unlock()
+		w.Header().Set("Content-Type", "image/svg+xml")
+		_, _ = io.WriteString(w, svg)
+	}))
+	defer upstream.Close()
+	app.Icons.SetBaseURL(upstream.URL)
+
+	publicCustom, err := app.Icons.Upload(ctx, "public.svg", strings.NewReader(svg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateCustom, err := app.Icons.Upload(ctx, "private.svg", strings.NewReader(svg))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	createItem := func(boardID, sectionID int64, name, icon string, public, hidden bool) {
+		t.Helper()
+		if _, err := store.CreateItem(ctx, app.DB, store.ItemInput{
+			BoardID: boardID, SectionID: sectionID, Kind: "app", Name: name,
+			URL:  "https://" + strings.ToLower(strings.ReplaceAll(name, " ", "-")) + ".example",
+			Icon: icon, Public: public, Hidden: hidden, CheckEnabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	createItem(1, 1, "Public", "public-icon", true, false)
+	createItem(1, 1, "Private", "private-icon", false, false)
+	createItem(1, 1, "Hidden", "hidden-icon", true, true)
+	createItem(1, 1, "Public Custom", publicCustom, true, false)
+	createItem(1, 1, "Private Custom", privateCustom, false, false)
+
+	privateSection, err := store.CreateSection(ctx, app.DB, 1, "Private section", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createItem(1, privateSection, "Private Section Item", "private-section-icon", true, false)
+
+	privateBoard, err := store.CreateBoard(ctx, app.DB, "private-board", "Private board", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateBoardSection, err := store.CreateSection(ctx, app.DB, privateBoard, "Apps", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createItem(privateBoard, privateBoardSection, "Private Board Item", "private-board-icon", true, false)
+
+	if err := app.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	server := New(app, "127.0.0.1:0", "", time.Second)
+	ts := httptest.NewServer(server.Handler())
+	defer ts.Close()
+
+	jar, _ := cookiejar.New(nil)
+	admin := &http.Client{Jar: jar}
+	setup, err := admin.Post(ts.URL+"/api/v1/auth/setup", "application/json", bytes.NewBufferString(`{"password":"testpass123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup.Body.Close()
+	if setup.StatusCode != http.StatusCreated {
+		t.Fatalf("admin setup returned %d", setup.StatusCode)
+	}
+
+	get := func(client *http.Client, name string, want int) {
+		t.Helper()
+		response, err := client.Get(ts.URL + "/icons/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		response.Body.Close()
+		if response.StatusCode != want {
+			t.Fatalf("GET /icons/%s returned %d, want %d", name, response.StatusCode, want)
+		}
+	}
+	hitCount := func(name string) int {
+		hitsMu.Lock()
+		defer hitsMu.Unlock()
+		return hits[name]
+	}
+
+	anonymous := &http.Client{}
+	get(anonymous, "public-icon", http.StatusOK)
+	get(anonymous, "public-icon", http.StatusOK)
+	if got := hitCount("public-icon"); got != 1 {
+		t.Fatalf("cached public icon fetched upstream %d times", got)
+	}
+	get(anonymous, "immich", http.StatusOK)
+	get(anonymous, publicCustom, http.StatusOK)
+
+	for _, name := range []string{"private-icon", "hidden-icon", "private-section-icon", "private-board-icon"} {
+		get(anonymous, name, http.StatusNotFound)
+		if got := hitCount(name); got != 0 {
+			t.Fatalf("anonymous request fetched private upstream icon %q %d times", name, got)
+		}
+	}
+	get(anonymous, privateCustom, http.StatusNotFound)
+
+	get(admin, "private-icon", http.StatusOK)
+	if got := hitCount("private-icon"); got != 1 {
+		t.Fatalf("admin request fetched private icon %d times", got)
+	}
+	get(admin, privateCustom, http.StatusOK)
+
+	// The private icon is now cached in SQLite, but anonymous requests must
+	// still not be able to read it from the database.
+	get(anonymous, "private-icon", http.StatusNotFound)
+	if got := hitCount("private-icon"); got != 1 {
+		t.Fatalf("anonymous request triggered another fetch of cached private icon: %d", got)
+	}
+}
