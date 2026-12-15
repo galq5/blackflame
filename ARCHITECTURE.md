@@ -414,7 +414,7 @@ Pages:
 - Proxmox uses API tokens and optionally aggregates all nodes.
 - Kubernetes reuses the raw REST client and reports node/pod health.
 - Prometheus queries cover NAS disk/SMART metrics through exporters.
-- Calendar reads basic VEVENT entries; recurrence expansion is a follow-up.
+- Calendar reads VEVENT entries, expanding RRULE recurrences and EXDATE exclusions into the configured window.
 
 ## 12. Icons
 

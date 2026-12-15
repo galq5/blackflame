@@ -92,5 +92,6 @@ widgets:
     maxEvents: 5
 ```
 
-Basic VEVENT entries are supported. Recurrence expansion is not yet implemented;
-a recurring event may not appear unless the feed materializes the occurrence.
+VEVENT entries are supported, including recurring events (RRULE with common
+frequency, interval, count, until, BYDAY, BYMONTHDAY, and BYMONTH fields) and
+EXDATE exclusions. Occurrences are expanded into the configured time window.

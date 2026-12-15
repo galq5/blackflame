@@ -52,38 +52,68 @@ func fetchCalendar(ctx context.Context, cfg *config.CalendarWidget) (any, error)
 	if maxEvents <= 0 {
 		maxEvents = 5
 	}
-	now := time.Now()
+	return calendarData(calendar, time.Now(), days, maxEvents), nil
+}
+
+func calendarData(calendar *ics.Calendar, now time.Time, days, maxEvents int) CalendarData {
+	if days <= 0 {
+		days = 7
+	}
+	if maxEvents <= 0 {
+		maxEvents = 5
+	}
 	until := now.AddDate(0, 0, days)
 	events := make([]CalendarEvent, 0, maxEvents)
 	for _, event := range calendar.Events() {
-		start, err := event.GetStartAt()
-		if err != nil || start.After(until) {
-			continue
-		}
-		end, _ := event.GetEndAt()
-		if end.IsZero() {
-			end = start
-		}
-		if end.Before(now) {
-			continue
-		}
-		summary := strings.TrimSpace(propertyValue(event.GetProperty(ics.ComponentPropertySummary)))
-		if summary == "" {
-			summary = "Untitled event"
-		}
-		location := strings.TrimSpace(propertyValue(event.GetProperty(ics.ComponentPropertyLocation)))
-		events = append(events, CalendarEvent{
-			Summary:  summary,
-			Start:    start,
-			End:      end,
-			Location: location,
-		})
+		events = append(events, calendarEventOccurrences(event, now, until, maxEvents)...)
 	}
 	sort.Slice(events, func(i, j int) bool { return events[i].Start.Before(events[j].Start) })
 	if len(events) > maxEvents {
 		events = events[:maxEvents]
 	}
-	return CalendarData{Events: events}, nil
+	return CalendarData{Events: events}
+}
+
+func calendarEventOccurrences(event *ics.VEvent, now, until time.Time, maxEvents int) []CalendarEvent {
+	start, err := event.GetStartAt()
+	if err != nil || start.After(until) {
+		return nil
+	}
+	end, _ := event.GetEndAt()
+	if end.IsZero() {
+		end = start
+	}
+	summary := strings.TrimSpace(propertyValue(event.GetProperty(ics.ComponentPropertySummary)))
+	if summary == "" {
+		summary = "Untitled event"
+	}
+	location := strings.TrimSpace(propertyValue(event.GetProperty(ics.ComponentPropertyLocation)))
+
+	rule := firstRecurrenceRule(event)
+	if rule == nil {
+		return singleCalendarEvent(summary, location, start, end, now)
+	}
+	return expandRecurringEvent(event, rule, summary, location, start, end, now, until, maxEvents)
+}
+
+func singleCalendarEvent(summary, location string, start, end, now time.Time) []CalendarEvent {
+	if end.Before(now) {
+		return nil
+	}
+	return []CalendarEvent{{
+		Summary:  summary,
+		Start:    start,
+		End:      end,
+		Location: location,
+	}}
+}
+
+func firstRecurrenceRule(event *ics.VEvent) *ics.RecurrenceRule {
+	rules, err := event.GetRRules()
+	if err != nil || len(rules) == 0 {
+		return nil
+	}
+	return rules[0]
 }
 
 func propertyValue(property *ics.IANAProperty) string {
