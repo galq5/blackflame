@@ -1,12 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -506,15 +508,15 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "settings_unavailable", "settings could not be loaded")
 		return
 	}
-	// Apply each provided category by unmarshalling into the existing value.
-	// encoding/json preserves fields that are absent from the request, which
-	// gives PATCH semantics even for nested widget settings.
+	// Apply each provided category as a JSON PATCH: absent object fields keep
+	// their existing values, while provided lists and maps replace the
+	// existing value wholesale instead of inheriting stale entries.
 	apply := func(key string, target any) bool {
 		raw, ok := payload[key]
 		if !ok {
 			return true
 		}
-		if err := json.Unmarshal(raw, target); err != nil {
+		if err := applyJSONPatch(raw, reflect.ValueOf(target).Elem()); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_settings", fmt.Sprintf("%s: %v", key, err))
 			return false
 		}
@@ -531,21 +533,6 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		!apply("icons", &cfg.Icons) {
 		return
 	}
-	// Maps need replacement rather than merge semantics so removing a theme
-	// variable through PATCH actually removes it.
-	if raw, ok := payload["theme"]; ok {
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &fields); err == nil {
-			if variables, present := fields["variables"]; present {
-				var next map[string]string
-				if err := json.Unmarshal(variables, &next); err != nil {
-					writeError(w, http.StatusBadRequest, "invalid_settings", "theme.variables: "+err.Error())
-					return
-				}
-				cfg.Theme.Variables = next
-			}
-		}
-	}
 	if err := cfg.Validate(); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_settings", err.Error())
 		return
@@ -556,6 +543,132 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	s.reloadAfterMutation(r)
 	writeNoContent(w)
+}
+
+// applyJSONPatch merges raw into target with object-level PATCH semantics.
+// Provided slices and maps are decoded into a fresh zero value and assigned,
+// so encoding/json cannot reuse old backing storage or merge stale entries.
+func applyJSONPatch(raw []byte, target reflect.Value) error {
+	if !target.IsValid() || !target.CanSet() {
+		return fmt.Errorf("patch target is not settable")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return fmt.Errorf("empty JSON value")
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return json.Unmarshal(raw, target.Addr().Interface())
+	}
+	switch target.Kind() {
+	case reflect.Pointer:
+		elem := target.Type().Elem()
+		if elem.Kind() == reflect.Struct && trimmed[0] == '{' {
+			if target.IsNil() {
+				target.Set(reflect.New(elem))
+			}
+			return applyJSONPatch(raw, target.Elem())
+		}
+		if elem.Kind() == reflect.Struct || elem.Kind() == reflect.Slice || elem.Kind() == reflect.Map {
+			next := reflect.New(elem)
+			if err := json.Unmarshal(raw, next.Interface()); err != nil {
+				return err
+			}
+			target.Set(next)
+			return nil
+		}
+		return json.Unmarshal(raw, target.Addr().Interface())
+	case reflect.Struct:
+		if trimmed[0] != '{' {
+			return json.Unmarshal(raw, target.Addr().Interface())
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return err
+		}
+		known := jsonFieldIndexes(target.Type())
+		for key, value := range fields {
+			index, ok := lookupJSONField(known, key)
+			if !ok {
+				continue
+			}
+			field := target.FieldByIndex(index)
+			if !field.CanSet() {
+				continue
+			}
+			if err := applyJSONPatch(value, field); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Slice, reflect.Map:
+		next := reflect.New(target.Type())
+		if err := json.Unmarshal(raw, next.Interface()); err != nil {
+			return err
+		}
+		target.Set(next.Elem())
+		return nil
+	default:
+		return json.Unmarshal(raw, target.Addr().Interface())
+	}
+}
+
+type jsonFieldCandidate struct {
+	index []int
+	depth int
+}
+
+func jsonFieldIndexes(t reflect.Type) map[string][]int {
+	candidates := make(map[string]jsonFieldCandidate)
+	var collect func(t reflect.Type, prefix []int, depth int)
+	collect = func(t reflect.Type, prefix []int, depth int) {
+		for i := 0; i < t.NumField(); i++ {
+			field := t.Field(i)
+			if field.PkgPath != "" {
+				continue
+			}
+			tag := field.Tag.Get("json")
+			if tag == "-" {
+				continue
+			}
+			name, _, _ := strings.Cut(tag, ",")
+			index := append(append([]int(nil), prefix...), i)
+			if field.Anonymous && name == "" {
+				embedded := field.Type
+				if embedded.Kind() == reflect.Pointer {
+					embedded = embedded.Elem()
+				}
+				if embedded.Kind() == reflect.Struct {
+					collect(embedded, index, depth+1)
+					continue
+				}
+			}
+			if name == "" {
+				name = field.Name
+			}
+			current, exists := candidates[name]
+			if !exists || depth < current.depth {
+				candidates[name] = jsonFieldCandidate{index: index, depth: depth}
+			}
+		}
+	}
+	collect(t, nil, 0)
+	fields := make(map[string][]int, len(candidates))
+	for name, candidate := range candidates {
+		fields[name] = candidate.index
+	}
+	return fields
+}
+
+func lookupJSONField(fields map[string][]int, key string) ([]int, bool) {
+	if index, ok := fields[key]; ok {
+		return index, true
+	}
+	for name, index := range fields {
+		if strings.EqualFold(name, key) {
+			return index, true
+		}
+	}
+	return nil, false
 }
 
 func (s *Server) handleImportFlame(w http.ResponseWriter, r *http.Request) {

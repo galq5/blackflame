@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -839,6 +840,146 @@ func TestSettingsPatchMergesNestedFields(t *testing.T) {
 	}
 	if _, ok := response.Config.Theme.Variables["shadow"]; ok {
 		t.Fatalf("removed theme variable survived a patch: %+v", response.Config.Theme.Variables)
+	}
+}
+
+func TestSettingsPatchReplacesListsWithoutStaleEntries(t *testing.T) {
+	app, cleanup := testApp(t)
+	defer cleanup()
+	server := New(app, "127.0.0.1:0", "", time.Second)
+	ts := httptest.NewServer(server.Handler())
+	defer ts.Close()
+	client, csrf := setupAdminClient(t, ts)
+
+	patch := func(body string) {
+		t.Helper()
+		request, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/settings", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("X-CSRF-Token", csrf)
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusNoContent {
+			data, _ := io.ReadAll(response.Body)
+			t.Fatalf("settings patch returned %d: %s", response.StatusCode, data)
+		}
+	}
+	settings := func() config.Config {
+		t.Helper()
+		response, err := client.Get(ts.URL + "/api/v1/admin/settings")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("admin settings returned %d", response.StatusCode)
+		}
+		var payload struct {
+			Settings config.Config `json:"settings"`
+		}
+		if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		return payload.Settings
+	}
+
+	patch(`{
+		"branding":{"name":"Initial","description":"Keep description","logo":"keep-logo"},
+		"theme":{"preset":"nord","variables":{"accent":"red","shadow":"none"}},
+		"layout":{"showHero":true,"showSearch":false,"showClock":true,"showWeather":false},
+		"search":{"providers":[
+			{"name":"Alpha","prefix":"/a","url":"https://alpha.example/search?q=%s"},
+			{"name":"Beta","prefix":"/b","url":"https://beta.example/search?q=%s"}
+		]},
+		"weather":{"enabled":true,"location":"Lisbon","units":"metric"},
+		"widgets":{
+			"prometheus":{"enabled":true,"url":"https://prom.example","title":"Prom","queries":[
+				{"label":"CPU","query":"up","unit":"percent"},
+				{"label":"Memory","query":"mem","unit":"bytes"}
+			]},
+			"kubernetes":{"enabled":false,"namespaces":["default","prod"]}
+		},
+		"discovery":{"kubernetes":{"namespaces":["ns-a","ns-b"]}}
+	}`)
+	before := settings()
+
+	patch(`{
+		"search":{"providers":[{"name":"Gamma","prefix":"/g","url":"https://gamma.example/?q=%s"}]},
+		"widgets":{
+			"prometheus":{"queries":[{"label":"CPU only","query":"cpu_usage"}]},
+			"kubernetes":{"namespaces":["only-ns"]}
+		},
+		"discovery":{"kubernetes":{"namespaces":["one-ns"]}}
+	}`)
+	after := settings()
+
+	if len(after.Search.Providers) != 1 || after.Search.Providers[0].Name != "Gamma" {
+		t.Fatalf("search providers were not replaced: %+v", after.Search.Providers)
+	}
+	if after.Widgets.Prometheus == nil {
+		t.Fatal("prometheus widget disappeared")
+	}
+	queries := after.Widgets.Prometheus.Queries
+	if len(queries) != 1 || queries[0].Label != "CPU only" || queries[0].Query != "cpu_usage" {
+		t.Fatalf("prometheus queries were not replaced: %+v", queries)
+	}
+	if queries[0].Unit != "" {
+		t.Fatalf("omitted query unit inherited stale value %q", queries[0].Unit)
+	}
+	if after.Widgets.Prometheus.URL != "https://prom.example" || after.Widgets.Prometheus.Title != "Prom" || !after.Widgets.Prometheus.Enabled {
+		t.Fatalf("partial prometheus patch lost sibling fields: %+v", after.Widgets.Prometheus)
+	}
+	if after.Widgets.Kubernetes == nil || !reflect.DeepEqual(after.Widgets.Kubernetes.Namespaces, []string{"only-ns"}) {
+		t.Fatalf("widget kubernetes namespaces were not replaced: %+v", after.Widgets.Kubernetes)
+	}
+	if !reflect.DeepEqual(after.Discovery.Kubernetes.Namespaces, []string{"one-ns"}) {
+		t.Fatalf("discovery kubernetes namespaces were not replaced: %+v", after.Discovery.Kubernetes.Namespaces)
+	}
+	if after.Discovery.Kubernetes.IntervalSeconds != before.Discovery.Kubernetes.IntervalSeconds {
+		t.Fatalf("partial discovery patch lost interval: %+v", after.Discovery.Kubernetes)
+	}
+	if after.Branding != before.Branding || !reflect.DeepEqual(after.Theme, before.Theme) || after.Layout != before.Layout ||
+		after.Weather != before.Weather || after.Status != before.Status || after.Icons != before.Icons {
+		t.Fatalf("omitted settings categories changed: before=%+v after=%+v", before, after)
+	}
+
+	// Nested object patches must still preserve sibling fields.
+	patch(`{"widgets":{"prometheus":{"title":"Renamed"}}}`)
+	renamed := settings()
+	if renamed.Widgets.Prometheus == nil || renamed.Widgets.Prometheus.Title != "Renamed" ||
+		renamed.Widgets.Prometheus.URL != "https://prom.example" ||
+		len(renamed.Widgets.Prometheus.Queries) != 1 ||
+		renamed.Widgets.Kubernetes == nil ||
+		!reflect.DeepEqual(renamed.Widgets.Kubernetes.Namespaces, []string{"only-ns"}) {
+		t.Fatalf("nested widget patch did not merge correctly: %+v", renamed.Widgets)
+	}
+
+	patch(`{
+		"search":{"providers":[]},
+		"widgets":{
+			"prometheus":{"enabled":false,"queries":[]},
+			"kubernetes":{"namespaces":[]}
+		},
+		"discovery":{"kubernetes":{"namespaces":[]}}
+	}`)
+	cleared := settings()
+	if len(cleared.Search.Providers) != 0 {
+		t.Fatalf("empty search providers did not clear list: %+v", cleared.Search.Providers)
+	}
+	if cleared.Widgets.Prometheus == nil || len(cleared.Widgets.Prometheus.Queries) != 0 {
+		t.Fatalf("empty prometheus queries did not clear list: %+v", cleared.Widgets.Prometheus)
+	}
+	if cleared.Widgets.Kubernetes == nil || len(cleared.Widgets.Kubernetes.Namespaces) != 0 {
+		t.Fatalf("empty widget kubernetes namespaces did not clear list: %+v", cleared.Widgets.Kubernetes)
+	}
+	if len(cleared.Discovery.Kubernetes.Namespaces) != 0 {
+		t.Fatalf("empty discovery kubernetes namespaces did not clear list: %+v", cleared.Discovery.Kubernetes.Namespaces)
+	}
+	if cleared.Branding != before.Branding || !reflect.DeepEqual(cleared.Theme, before.Theme) || cleared.Layout != before.Layout ||
+		cleared.Weather != before.Weather || cleared.Status != before.Status || cleared.Icons != before.Icons {
+		t.Fatalf("omitted settings categories changed after list clearing: before=%+v after=%+v", before, cleared)
 	}
 }
 
