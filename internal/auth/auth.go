@@ -3,9 +3,11 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -16,10 +18,13 @@ import (
 )
 
 var (
-	ErrInvalidPassword   = errors.New("invalid password")
-	ErrRateLimited       = errors.New("too many attempts; try again later")
-	ErrAlreadyConfigured = errors.New("password is already configured")
-	ErrNotAuthenticated  = errors.New("not authenticated")
+	ErrInvalidPassword        = errors.New("invalid password")
+	ErrRateLimited            = errors.New("too many attempts; try again later")
+	ErrAlreadyConfigured      = errors.New("password is already configured")
+	ErrNotAuthenticated       = errors.New("not authenticated")
+	ErrPasswordManagedByEnv   = errors.New("password is managed by the environment")
+	ErrPasswordNotConfigured  = errors.New("password is not configured")
+	ErrConcurrentPasswordEdit = errors.New("password changed concurrently; try again")
 )
 
 const (
@@ -83,7 +88,12 @@ func (m *Manager) SetPassword(ctx context.Context, password string) error {
 	if err != nil {
 		return err
 	}
-	result, err := m.db.ExecContext(ctx, `
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin password setup: %w", err)
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `
 		INSERT INTO settings(key, value) VALUES (?, ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE settings.value = ''`, passwordSetting, hash)
 	if err != nil {
@@ -96,6 +106,76 @@ func (m *Manager) SetPassword(ctx context.Context, password string) error {
 	if affected == 0 {
 		return ErrAlreadyConfigured
 	}
+	// A new password invalidates every session issued before it existed.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions`); err != nil {
+		return fmt.Errorf("invalidate sessions: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store password: %w", err)
+	}
+	return nil
+}
+
+// ChangePassword rotates the stored password after verifying the current one.
+// All existing sessions, including the caller's, are invalidated so a leaked
+// password or session cannot outlive the rotation.
+func (m *Manager) ChangePassword(ctx context.Context, currentPassword, newPassword string) error {
+	if m.envPassword != "" {
+		return ErrPasswordManagedByEnv
+	}
+	if len(newPassword) < 8 {
+		return fmt.Errorf("password must be at least 8 characters")
+	}
+	var hash string
+	err := m.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, passwordSetting).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && hash == "") {
+		return ErrPasswordNotConfigured
+	}
+	if err != nil {
+		return fmt.Errorf("read password hash: %w", err)
+	}
+	ok, err := VerifyPassword(currentPassword, hash)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrInvalidPassword
+	}
+	newHash, err := HashPassword(newPassword)
+	if err != nil {
+		return err
+	}
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin password change: %w", err)
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `
+		UPDATE settings SET value = ? WHERE key = ? AND value = ?`, newHash, passwordSetting, hash)
+	if err != nil {
+		return fmt.Errorf("store password: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check password change result: %w", err)
+	}
+	if affected == 0 {
+		return ErrConcurrentPasswordEdit
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions`); err != nil {
+		return fmt.Errorf("invalidate sessions: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store password: %w", err)
+	}
+	return nil
+}
+
+// LogoutAll deletes every session, signing out all browsers for this instance.
+func (m *Manager) LogoutAll(ctx context.Context) error {
+	if _, err := m.db.ExecContext(ctx, `DELETE FROM sessions`); err != nil {
+		return fmt.Errorf("logout all sessions: %w", err)
+	}
 	return nil
 }
 
@@ -103,7 +183,7 @@ func (m *Manager) Login(ctx context.Context, password, clientIP string) (*Sessio
 	if !m.limiter.Allow(clientIP) {
 		return nil, ErrRateLimited
 	}
-	ok, err := m.verify(ctx, password)
+	ok, credentialFP, err := m.verify(ctx, password)
 	if err != nil {
 		return nil, err
 	}
@@ -133,10 +213,11 @@ func (m *Manager) Login(ctx context.Context, password, clientIP string) (*Sessio
 		ExpiresAt: now.Add(sessionTTL),
 	}
 	_, err = m.db.ExecContext(ctx, `
-		INSERT INTO sessions(id, csrf, role, created_at, expires_at)
-		VALUES (?, ?, ?, ?, ?)`,
+		INSERT INTO sessions(id, csrf, role, created_at, expires_at, credential_fp)
+		VALUES (?, ?, ?, ?, ?, ?)`,
 		session.ID, session.CSRF, session.Role,
 		session.CreatedAt.Format(time.RFC3339), session.ExpiresAt.Format(time.RFC3339),
+		credentialFP,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create session: %w", err)
@@ -149,10 +230,10 @@ func (m *Manager) Authenticate(ctx context.Context, token string) (*Session, err
 		return nil, ErrNotAuthenticated
 	}
 	var session Session
-	var created, expires string
+	var created, expires, credentialFP string
 	err := m.db.QueryRowContext(ctx, `
-		SELECT id, csrf, role, created_at, expires_at
-		FROM sessions WHERE id = ?`, token).Scan(&session.ID, &session.CSRF, &session.Role, &created, &expires)
+		SELECT id, csrf, role, created_at, expires_at, credential_fp
+		FROM sessions WHERE id = ?`, token).Scan(&session.ID, &session.CSRF, &session.Role, &created, &expires, &credentialFP)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotAuthenticated
 	}
@@ -162,6 +243,16 @@ func (m *Manager) Authenticate(ctx context.Context, token string) (*Session, err
 	session.CreatedAt, _ = time.Parse(time.RFC3339, created)
 	session.ExpiresAt, _ = time.Parse(time.RFC3339, expires)
 	if time.Now().UTC().After(session.ExpiresAt) {
+		_ = m.Logout(ctx, token)
+		return nil, ErrNotAuthenticated
+	}
+	// Sessions are bound to the credential that created them. This also
+	// rejects legacy rows created before credential fingerprints existed.
+	currentFP, err := m.currentCredentialFingerprint(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if credentialFP == "" || subtle.ConstantTimeCompare([]byte(credentialFP), []byte(currentFP)) != 1 {
 		_ = m.Logout(ctx, token)
 		return nil, ErrNotAuthenticated
 	}
@@ -176,19 +267,47 @@ func (m *Manager) Logout(ctx context.Context, token string) error {
 	return err
 }
 
-func (m *Manager) verify(ctx context.Context, password string) (bool, error) {
+func (m *Manager) verify(ctx context.Context, password string) (bool, string, error) {
 	if m.envPassword != "" {
-		return subtle.ConstantTimeCompare([]byte(password), []byte(m.envPassword)) == 1, nil
+		ok := subtle.ConstantTimeCompare([]byte(password), []byte(m.envPassword)) == 1
+		return ok, credentialFingerprint("env", m.envPassword), nil
 	}
 	var hash string
 	err := m.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, passwordSetting).Scan(&hash)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && hash == "") {
+		return false, "", nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("read password hash: %w", err)
+		return false, "", fmt.Errorf("read password hash: %w", err)
 	}
-	return VerifyPassword(password, hash)
+	ok, err := VerifyPassword(password, hash)
+	if err != nil {
+		return false, "", err
+	}
+	return ok, credentialFingerprint("stored", hash), nil
+}
+
+func (m *Manager) currentCredentialFingerprint(ctx context.Context) (string, error) {
+	if m.envPassword != "" {
+		return credentialFingerprint("env", m.envPassword), nil
+	}
+	var hash string
+	err := m.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, passwordSetting).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && hash == "") {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read password hash: %w", err)
+	}
+	return credentialFingerprint("stored", hash), nil
+}
+
+// credentialFingerprint derives a one-way marker for the active credential.
+// The source prefix keeps environment and stored credentials distinct even if
+// their values happen to be identical.
+func credentialFingerprint(kind, value string) string {
+	sum := sha256.Sum256([]byte("blackflame-auth-" + kind + "\x00" + value))
+	return kind + ":" + hex.EncodeToString(sum[:])
 }
 
 func HashPassword(password string) (string, error) {

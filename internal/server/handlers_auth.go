@@ -11,6 +11,11 @@ type credentials struct {
 	Password string `json:"password"`
 }
 
+type passwordChange struct {
+	CurrentPassword string `json:"currentPassword"`
+	NewPassword     string `json:"newPassword"`
+}
+
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	session, authenticated, setupRequired := s.authState(r.Context(), r)
 	response := map[string]any{
@@ -106,6 +111,43 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		"role":          session.Role,
 		"expiresAt":     session.ExpiresAt,
 	})
+}
+
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdminMutation(w, r) == nil {
+		return
+	}
+	var payload passwordChange
+	if !readJSON(w, r, &payload) {
+		return
+	}
+	if len(payload.NewPassword) < 8 {
+		writeError(w, http.StatusBadRequest, "weak_password", "password must be at least 8 characters")
+		return
+	}
+	if !s.app.Auth.AllowAttempt(clientIP(r)) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many attempts; try again later")
+		return
+	}
+	if err := s.app.Auth.ChangePassword(r.Context(), payload.CurrentPassword, payload.NewPassword); err != nil {
+		s.handleStoreError(w, err)
+		return
+	}
+	s.app.Auth.ClearAttempts(clientIP(r))
+	s.clearSessionCookie(w, r)
+	writeNoContent(w)
+}
+
+func (s *Server) handleLogoutAll(w http.ResponseWriter, r *http.Request) {
+	if s.requireAdminMutation(w, r) == nil {
+		return
+	}
+	if err := s.app.Auth.LogoutAll(r.Context()); err != nil {
+		s.handleStoreError(w, err)
+		return
+	}
+	s.clearSessionCookie(w, r)
+	writeNoContent(w)
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {

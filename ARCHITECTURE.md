@@ -269,6 +269,8 @@ Runtime flags are not content config: `--listen`, `--data`, `--config`, `--base-
 |---|---|
 | `POST /api/v1/auth/login` | Unlock edit mode |
 | `POST /api/v1/auth/logout` | End session |
+| `POST /api/v1/auth/logout-all` | End every session (authenticated + CSRF) |
+| `POST /api/v1/auth/password` | Rotate stored password and invalidate all sessions (authenticated + CSRF) |
 | `GET /api/v1/auth/me` | Current role and session state |
 
 ### 8.3 Editor (UI mode only)
@@ -442,7 +444,8 @@ Pages:
 - Session cookie: `HttpOnly`, `SameSite=Lax`, `Secure` when applicable.
 - CSRF token or strict same-origin validation for mutations.
 - Login rate limiting and lockout/backoff.
-- Logout invalidates the session.
+- Sessions are bound to a fingerprint of the active credential (stored password hash or environment password); password changes and rotations invalidate existing sessions.
+- Logout invalidates the session; logout-all invalidates every session.
 
 ### 13.2 Private content
 

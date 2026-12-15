@@ -1084,3 +1084,193 @@ func TestAnonymousSSEReceivesConfigNotifications(t *testing.T) {
 		}
 	}
 }
+
+func TestChangePasswordRotatesCredentialsAndInvalidatesSessions(t *testing.T) {
+	app, cleanup := testApp(t)
+	defer cleanup()
+	server := New(app, "127.0.0.1:0", "", time.Second)
+	ts := httptest.NewServer(server.Handler())
+	defer ts.Close()
+
+	jar1, _ := cookiejar.New(nil)
+	client1 := &http.Client{Jar: jar1}
+	setup, err := client1.Post(ts.URL+"/api/v1/auth/setup", "application/json", bytes.NewBufferString(`{"password":"first-pass-123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var setupResponse struct {
+		CSRF string `json:"csrf"`
+	}
+	if err := json.NewDecoder(setup.Body).Decode(&setupResponse); err != nil {
+		t.Fatal(err)
+	}
+	setup.Body.Close()
+
+	jar2, _ := cookiejar.New(nil)
+	client2 := &http.Client{Jar: jar2}
+	login, err := client2.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewBufferString(`{"password":"first-pass-123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loginResponse struct {
+		CSRF string `json:"csrf"`
+	}
+	if err := json.NewDecoder(login.Body).Decode(&loginResponse); err != nil {
+		t.Fatal(err)
+	}
+	login.Body.Close()
+
+	adminSettings := func(client *http.Client) int {
+		response, err := client.Get(ts.URL + "/api/v1/admin/settings")
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		return response.StatusCode
+	}
+	if status := adminSettings(client1); status != http.StatusOK {
+		t.Fatalf("old session should work before password change, got %d", status)
+	}
+	if status := adminSettings(client2); status != http.StatusOK {
+		t.Fatalf("second session should work before password change, got %d", status)
+	}
+
+	changePassword := func(client *http.Client, csrf, current, next string) *http.Response {
+		body, _ := json.Marshal(map[string]string{"currentPassword": current, "newPassword": next})
+		request, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/password", bytes.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		if csrf != "" {
+			request.Header.Set("X-CSRF-Token", csrf)
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+
+	response := changePassword(client2, loginResponse.CSRF, "wrong-current", "second-pass-456")
+	response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong current password returned %d", response.StatusCode)
+	}
+	if status := adminSettings(client1); status != http.StatusOK {
+		t.Fatalf("failed password change invalidated session, got %d", status)
+	}
+
+	response = changePassword(client2, "", "first-pass-123", "second-pass-456")
+	response.Body.Close()
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing CSRF on password change returned %d", response.StatusCode)
+	}
+	response = changePassword(client2, loginResponse.CSRF, "first-pass-123", "short")
+	response.Body.Close()
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("weak new password returned %d", response.StatusCode)
+	}
+
+	response = changePassword(client2, loginResponse.CSRF, "first-pass-123", "second-pass-456")
+	response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("password change returned %d", response.StatusCode)
+	}
+	if status := adminSettings(client1); status != http.StatusUnauthorized {
+		t.Fatalf("old session survived password change: %d", status)
+	}
+	if status := adminSettings(client2); status != http.StatusUnauthorized {
+		t.Fatalf("changed session survived password change: %d", status)
+	}
+
+	oldLogin, err := client2.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewBufferString(`{"password":"first-pass-123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldLogin.Body.Close()
+	if oldLogin.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("old password login returned %d", oldLogin.StatusCode)
+	}
+	newLogin, err := client2.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewBufferString(`{"password":"second-pass-456"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var newLoginResponse struct {
+		CSRF string `json:"csrf"`
+	}
+	if err := json.NewDecoder(newLogin.Body).Decode(&newLoginResponse); err != nil {
+		t.Fatal(err)
+	}
+	newLogin.Body.Close()
+	if newLogin.StatusCode != http.StatusOK || newLoginResponse.CSRF == "" {
+		t.Fatalf("new password login returned %d", newLogin.StatusCode)
+	}
+	if status := adminSettings(client2); status != http.StatusOK {
+		t.Fatalf("new session after password change returned %d", status)
+	}
+}
+
+func TestLogoutAllInvalidatesEverySession(t *testing.T) {
+	app, cleanup := testApp(t)
+	defer cleanup()
+	server := New(app, "127.0.0.1:0", "", time.Second)
+	ts := httptest.NewServer(server.Handler())
+	defer ts.Close()
+
+	jar1, _ := cookiejar.New(nil)
+	client1 := &http.Client{Jar: jar1}
+	setup, err := client1.Post(ts.URL+"/api/v1/auth/setup", "application/json", bytes.NewBufferString(`{"password":"testpass123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var setupResponse struct {
+		CSRF string `json:"csrf"`
+	}
+	if err := json.NewDecoder(setup.Body).Decode(&setupResponse); err != nil {
+		t.Fatal(err)
+	}
+	setup.Body.Close()
+
+	jar2, _ := cookiejar.New(nil)
+	client2 := &http.Client{Jar: jar2}
+	login, err := client2.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewBufferString(`{"password":"testpass123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	login.Body.Close()
+
+	logoutAll, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/logout-all", nil)
+	logoutAll.Header.Set("X-CSRF-Token", setupResponse.CSRF)
+	response, err := client1.Do(logoutAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("logout-all returned %d", response.StatusCode)
+	}
+	for name, client := range map[string]*http.Client{"first": client1, "second": client2} {
+		check, err := client.Get(ts.URL + "/api/v1/admin/settings")
+		if err != nil {
+			t.Fatal(err)
+		}
+		check.Body.Close()
+		if check.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s session survived logout-all: %d", name, check.StatusCode)
+		}
+	}
+	newLogin, err := client1.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewBufferString(`{"password":"testpass123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newLogin.Body.Close()
+	if newLogin.StatusCode != http.StatusOK {
+		t.Fatalf("login after logout-all returned %d", newLogin.StatusCode)
+	}
+	check, err := client1.Get(ts.URL + "/api/v1/admin/settings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check.Body.Close()
+	if check.StatusCode != http.StatusOK {
+		t.Fatalf("new session after logout-all returned %d", check.StatusCode)
+	}
+}

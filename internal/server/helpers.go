@@ -252,6 +252,15 @@ func (s *Server) handleStoreError(w http.ResponseWriter, err error) {
 	case errors.Is(err, auth.ErrAlreadyConfigured):
 		writeError(w, http.StatusConflict, "already_configured", "password is already configured")
 		return
+	case errors.Is(err, auth.ErrPasswordManagedByEnv):
+		writeError(w, http.StatusConflict, "password_managed_by_env", "password is managed by the environment")
+		return
+	case errors.Is(err, auth.ErrPasswordNotConfigured):
+		writeError(w, http.StatusConflict, "setup_required", "set an edit password before changing it")
+		return
+	case errors.Is(err, auth.ErrConcurrentPasswordEdit):
+		writeError(w, http.StatusConflict, "password_changed", "password changed concurrently; try again")
+		return
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "not found")
 		return

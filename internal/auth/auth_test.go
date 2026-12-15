@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/galq/blackflame/internal/store"
 )
@@ -147,5 +148,210 @@ func TestVerifyPasswordRejectsMalformedHashes(t *testing.T) {
 		if ok, err := VerifyPassword("anything", hash); err == nil || ok {
 			t.Fatalf("malformed hash %q was not rejected: ok=%v err=%v", hash, ok, err)
 		}
+	}
+}
+
+func TestStoredPasswordChangeInvalidatesSessions(t *testing.T) {
+	db, cleanup := testDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	manager, err := New(ctx, db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.SetPassword(ctx, "first password"); err != nil {
+		t.Fatal(err)
+	}
+	oldSession, err := manager.Login(ctx, "first password", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Authenticate(ctx, oldSession.ID); err != nil {
+		t.Fatalf("session should work before password change: %v", err)
+	}
+	if err := manager.ChangePassword(ctx, "wrong password", "second password"); err != ErrInvalidPassword {
+		t.Fatalf("expected invalid password for wrong current password, got %v", err)
+	}
+	if _, err := manager.Authenticate(ctx, oldSession.ID); err != nil {
+		t.Fatalf("failed password change should keep session: %v", err)
+	}
+	if err := manager.ChangePassword(ctx, "first password", "second password"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Authenticate(ctx, oldSession.ID); err != ErrNotAuthenticated {
+		t.Fatalf("expected old session to be invalidated, got %v", err)
+	}
+	if _, err := manager.Login(ctx, "first password", "127.0.0.1"); err != ErrInvalidPassword {
+		t.Fatalf("expected old password to fail, got %v", err)
+	}
+	newSession, err := manager.Login(ctx, "second password", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("new password did not authenticate: %v", err)
+	}
+	if _, err := manager.Authenticate(ctx, newSession.ID); err != nil {
+		t.Fatalf("new session did not authenticate: %v", err)
+	}
+}
+
+func TestStoredPasswordChangeAcrossRestartInvalidatesSessions(t *testing.T) {
+	db, cleanup := testDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	manager, err := New(ctx, db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.SetPassword(ctx, "first password"); err != nil {
+		t.Fatal(err)
+	}
+	oldSession, err := manager.Login(ctx, "first password", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Authenticate(ctx, oldSession.ID); err != nil {
+		t.Fatalf("session should work before password change: %v", err)
+	}
+	// Simulate an out-of-band stored password rotation followed by a restart.
+	newHash, err := HashPassword("second password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, newHash, passwordSetting); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := New(ctx, db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.Authenticate(ctx, oldSession.ID); err != ErrNotAuthenticated {
+		t.Fatalf("expected old session to fail after stored rotation, got %v", err)
+	}
+	if _, err := restarted.Login(ctx, "first password", "127.0.0.1"); err != ErrInvalidPassword {
+		t.Fatalf("expected old password to fail, got %v", err)
+	}
+	newSession, err := restarted.Login(ctx, "second password", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("new password did not authenticate after restart: %v", err)
+	}
+	if _, err := restarted.Authenticate(ctx, newSession.ID); err != nil {
+		t.Fatalf("new session did not authenticate: %v", err)
+	}
+}
+
+func TestEnvironmentPasswordChangeInvalidatesSessions(t *testing.T) {
+	db, cleanup := testDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	manager, err := New(ctx, db, "old-env-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSession, err := manager.Login(ctx, "old-env-password", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Authenticate(ctx, oldSession.ID); err != nil {
+		t.Fatalf("session should work before env password change: %v", err)
+	}
+
+	unchanged, err := New(ctx, db, "old-env-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unchanged.Authenticate(ctx, oldSession.ID); err != nil {
+		t.Fatalf("session should survive restart with unchanged env password: %v", err)
+	}
+
+	rotated, err := New(ctx, db, "new-env-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rotated.Authenticate(ctx, oldSession.ID); err != ErrNotAuthenticated {
+		t.Fatalf("expected old session to fail after env password change, got %v", err)
+	}
+	if _, err := rotated.Login(ctx, "old-env-password", "127.0.0.1"); err != ErrInvalidPassword {
+		t.Fatalf("expected old env password to fail, got %v", err)
+	}
+	newSession, err := rotated.Login(ctx, "new-env-password", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("new env password did not authenticate: %v", err)
+	}
+	if _, err := rotated.Authenticate(ctx, newSession.ID); err != nil {
+		t.Fatalf("new session did not authenticate: %v", err)
+	}
+	if err := rotated.ChangePassword(ctx, "new-env-password", "stored-password"); err != ErrPasswordManagedByEnv {
+		t.Fatalf("expected env-managed password error, got %v", err)
+	}
+}
+
+func TestSetPasswordAndLogoutAllInvalidateSessions(t *testing.T) {
+	db, cleanup := testDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	manager, err := New(ctx, db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO sessions(id, csrf, role, created_at, expires_at, credential_fp)
+		VALUES ('pre-setup-session', 'csrf', 'admin', ?, ?, 'legacy-fingerprint')`,
+		now, time.Now().UTC().Add(time.Hour).Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.SetPassword(ctx, "setup password"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Authenticate(ctx, "pre-setup-session"); err != ErrNotAuthenticated {
+		t.Fatalf("expected pre-setup session to be removed, got %v", err)
+	}
+	first, err := manager.Login(ctx, "setup password", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := manager.Login(ctx, "setup password", "127.0.0.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.LogoutAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, token := range []string{first.ID, second.ID} {
+		if _, err := manager.Authenticate(ctx, token); err != ErrNotAuthenticated {
+			t.Fatalf("expected session %q to be signed out, got %v", token, err)
+		}
+	}
+	if _, err := manager.Login(ctx, "setup password", "127.0.0.1"); err != nil {
+		t.Fatalf("login after logout-all failed: %v", err)
+	}
+}
+
+func TestLegacySessionWithoutCredentialFingerprintIsRejected(t *testing.T) {
+	db, cleanup := testDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	manager, err := New(ctx, db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.SetPassword(ctx, "setup password"); err != nil {
+		t.Fatal(err)
+	}
+	session, err := manager.Login(ctx, "setup password", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE sessions SET credential_fp = '' WHERE id = ?`, session.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Authenticate(ctx, session.ID); err != ErrNotAuthenticated {
+		t.Fatalf("expected legacy session to be rejected, got %v", err)
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id = ?`, session.ID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("legacy session was not pruned")
 	}
 }

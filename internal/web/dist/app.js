@@ -917,7 +917,7 @@ async function openSettingsModal(tab = 'theme') {
 function renderSettingsModal() {
   const tabs = [
     ['branding', 'Branding'], ['layout', 'Layout'], ['theme', 'Theme'], ['search', 'Search'], ['status', 'Status'],
-    ['weather', 'Weather'], ['discovery', 'Discovery'], ['integrations', 'Integrations'], ['data', 'Import / Export'], ['about', 'About'],
+    ['weather', 'Weather'], ['discovery', 'Discovery'], ['integrations', 'Integrations'], ['security', 'Security'], ['data', 'Import / Export'], ['about', 'About'],
   ];
   openModal(`
     ${modalHeader('Settings', 'Changes apply immediately after saving.')}
@@ -955,6 +955,7 @@ function renderSettingsBody() {
     case 'status': return renderStatusSettings(settings.status || {});
     case 'weather': return renderWeatherSettings(settings.weather || {});
     case 'discovery': return renderDiscoverySettings(settings.discovery || {});
+    case 'security': return renderSecuritySettings();
     case 'data': return renderDataSettings();
     case 'about': return renderAboutSettings();
     default: return renderThemeSettings(settings.theme || {});
@@ -1151,6 +1152,21 @@ function renderDiscoverySettings(discovery) {
     </div>
     <div style="margin-top:18px"><button type="button" class="btn" data-action="discovery-refresh">Refresh discovery now</button></div>
     <div class="hint" style="margin-top:8px">Discovery is read-only. Docker labels and Kubernetes annotations populate a Discovered board; user edits are preserved.</div>
+  `;
+}
+
+function renderSecuritySettings() {
+  return `
+    <form data-form="change-password">
+      <div class="form-grid">
+        <div class="field full"><label>Current password</label><input name="currentPassword" type="password" autocomplete="current-password" required></div>
+        <div class="field full"><label>New password</label><input name="newPassword" type="password" autocomplete="new-password" required minlength="8"><div class="hint">At least 8 characters. Changing the password rotates the hash and signs out every session, including this one.</div></div>
+        <div class="field full"><button type="submit" class="btn primary">Change password</button></div>
+      </div>
+    </form>
+    <div class="form-grid" style="margin-top:22px">
+      <div class="field full"><label>All sessions</label><button type="button" class="btn danger" data-action="logout-all">Sign out all sessions</button><div class="hint">Deletes every active session, including this browser.</div></div>
+    </div>
   `;
 }
 
@@ -1622,6 +1638,41 @@ async function handleLogout() {
   await load();
 }
 
+async function handleChangePassword(form) {
+  const fd = new FormData(form);
+  try {
+    await api('api/v1/auth/password', {
+      method: 'POST',
+      body: {
+        currentPassword: String(fd.get('currentPassword') || ''),
+        newPassword: String(fd.get('newPassword') || ''),
+      },
+    });
+    state.auth = { authenticated: false, setupRequired: false, csrf: null };
+    state.editing = false;
+    closeModal();
+    await load();
+    openLoginModal(false);
+    toast('Password changed. Sign in again with the new password.', 'success');
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+}
+
+async function handleLogoutAll() {
+  try {
+    await api('api/v1/auth/logout-all', { method: 'POST', body: {} });
+    state.auth = { authenticated: false, setupRequired: false, csrf: null };
+    state.editing = false;
+    closeModal();
+    await load();
+    openLoginModal(false);
+    toast('All sessions signed out', 'success');
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+}
+
 async function saveItem(form) {
   const fd = new FormData(form);
   const id = fd.get('id');
@@ -1778,6 +1829,7 @@ document.addEventListener('click', async (event) => {
   if (action === 'login') { openLoginModal(false); return; }
   if (action === 'setup') { openLoginModal(true); return; }
   if (action === 'logout') { await handleLogout(); return; }
+  if (action === 'logout-all') { await handleLogoutAll(); return; }
   if (action === 'edit') {
     if (!state.auth.authenticated) { openLoginModal(false); return; }
     if (state.boot?.readOnly) { toast('This instance is managed by configuration and is read-only', 'error'); return; }
@@ -1880,6 +1932,7 @@ document.addEventListener('submit', async (event) => {
     if (kind === 'item') { await saveItem(form); return; }
     if (kind === 'section') { await saveSection(form); return; }
     if (kind === 'board') { await saveBoard(form); return; }
+    if (kind === 'change-password') { await handleChangePassword(form); return; }
   } finally {
     form.dataset.submitting = '0';
   }

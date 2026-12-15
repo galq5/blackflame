@@ -221,6 +221,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/auth/setup", s.handleSetup)
 	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	mux.HandleFunc("POST /api/v1/auth/logout-all", s.handleLogoutAll)
+	mux.HandleFunc("POST /api/v1/auth/password", s.handleChangePassword)
 
 	mux.HandleFunc("POST /api/v1/boards", s.handleCreateBoard)
 	mux.HandleFunc("PATCH /api/v1/boards/{id}", s.handleUpdateBoard)
