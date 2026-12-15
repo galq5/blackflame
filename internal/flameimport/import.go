@@ -127,7 +127,8 @@ func Import(ctx context.Context, target *sql.DB, flamePath string, replace bool)
 			result.Skipped++
 			continue
 		}
-		if !validURL(app.URL) {
+		normalizedURL, ok := normalizeURL(app.URL)
+		if !ok {
 			result.Skipped++
 			continue
 		}
@@ -135,7 +136,7 @@ func Import(ctx context.Context, target *sql.DB, flamePath string, replace bool)
 		if mapped, ok := sectionByCategory[app.CategoryID]; ok {
 			sectionID = mapped
 		}
-		exists, err := itemExists(ctx, tx, sectionID, "app", app.Name, app.URL)
+		exists, err := itemExists(ctx, tx, sectionID, "app", app.Name, normalizedURL)
 		if err != nil {
 			return Result{}, err
 		}
@@ -148,7 +149,7 @@ func Import(ctx context.Context, target *sql.DB, flamePath string, replace bool)
 				board_id, section_id, kind, name, url, icon, description,
 				is_public, is_pinned, source, sort_order
 			) VALUES (?, ?, 'app', ?, ?, ?, ?, ?, ?, 'manual', ?)`,
-			boardID, sectionID, app.Name, app.URL, app.Icon, app.Description,
+			boardID, sectionID, app.Name, normalizedURL, app.Icon, app.Description,
 			boolInt(app.Public), boolInt(app.Pinned), orderValue(app.Order, index),
 		); err != nil {
 			return Result{}, fmt.Errorf("import app %q: %w", app.Name, err)
@@ -161,7 +162,8 @@ func Import(ctx context.Context, target *sql.DB, flamePath string, replace bool)
 			result.Skipped++
 			continue
 		}
-		if !validURL(bookmark.URL) {
+		normalizedURL, ok := normalizeURL(bookmark.URL)
+		if !ok {
 			result.Skipped++
 			continue
 		}
@@ -169,7 +171,7 @@ func Import(ctx context.Context, target *sql.DB, flamePath string, replace bool)
 		if mapped, ok := sectionByCategory[bookmark.CategoryID]; ok {
 			sectionID = mapped
 		}
-		exists, err := itemExists(ctx, tx, sectionID, "bookmark", bookmark.Name, bookmark.URL)
+		exists, err := itemExists(ctx, tx, sectionID, "bookmark", bookmark.Name, normalizedURL)
 		if err != nil {
 			return Result{}, err
 		}
@@ -182,7 +184,7 @@ func Import(ctx context.Context, target *sql.DB, flamePath string, replace bool)
 				board_id, section_id, kind, name, url, icon,
 				is_public, source, sort_order
 			) VALUES (?, ?, 'bookmark', ?, ?, ?, ?, 'manual', ?)`,
-			boardID, sectionID, bookmark.Name, bookmark.URL, bookmark.Icon,
+			boardID, sectionID, bookmark.Name, normalizedURL, bookmark.Icon,
 			boolInt(bookmark.Public), orderValue(bookmark.Order, index),
 		); err != nil {
 			return Result{}, fmt.Errorf("import bookmark %q: %w", bookmark.Name, err)
@@ -400,9 +402,61 @@ func itemExists(ctx context.Context, tx *sql.Tx, sectionID int64, kind, name, ur
 	return true, nil
 }
 
+// normalizeURL trims whitespace, treats scheme-less addresses (including
+// host:port forms) as http:// URLs, and only accepts http/https URLs.
+func normalizeURL(value string) (string, bool) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return "", false
+	}
+	if !hasExplicitScheme(trimmed) {
+		trimmed = "http://" + trimmed
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return "", false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	return trimmed, true
+}
+
+func hasExplicitScheme(value string) bool {
+	if strings.Contains(value, "://") {
+		return true
+	}
+	colon := strings.IndexAny(value, ":/?#")
+	if colon <= 0 || value[colon] != ':' {
+		return false
+	}
+	candidate := value[:colon]
+	if !isSchemeStart(candidate[0]) {
+		return false
+	}
+	for i := 1; i < len(candidate); i++ {
+		if !isSchemeChar(candidate[i]) {
+			return false
+		}
+	}
+	// A colon followed by digits is a host:port (for example
+	// jellyfin.lan:8096), not a URL scheme.
+	remainder := value[colon+1:]
+	return remainder == "" || remainder[0] < '0' || remainder[0] > '9'
+}
+
+func isSchemeStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isSchemeChar(c byte) bool {
+	return isSchemeStart(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+}
+
 func validURL(value string) bool {
-	parsed, err := url.Parse(strings.TrimSpace(value))
-	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
+	_, ok := normalizeURL(value)
+	return ok
 }
 
 func boolInt(value bool) int {

@@ -92,9 +92,112 @@ func TestImportFlameDatabase(t *testing.T) {
 	}
 }
 
-func TestValidURL(t *testing.T) {
-	if !validURL("https://example.com") || validURL("javascript:alert(1)") || validURL("") {
-		t.Fatal("URL validation is wrong")
+func TestNormalizeURL(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+		ok    bool
+	}{
+		{input: "example.com", want: "http://example.com", ok: true},
+		{input: "  jellyfin.lan:8096  ", want: "http://jellyfin.lan:8096", ok: true},
+		{input: "jellyfin.lan:8096/web/index.html", want: "http://jellyfin.lan:8096/web/index.html", ok: true},
+		{input: "http://example.com", want: "http://example.com", ok: true},
+		{input: " https://example.com/path?q=1 ", want: "https://example.com/path?q=1", ok: true},
+		{input: "HTTPS://Example.com", want: "HTTPS://Example.com", ok: true},
+		{input: "javascript:alert(1)", ok: false},
+		{input: "data:text/html,<h1>hi</h1>", ok: false},
+		{input: "ftp://example.com/file", ok: false},
+		{input: "file:///etc/passwd", ok: false},
+		{input: "", ok: false},
+		{input: "   ", ok: false},
+		{input: "http://", ok: false},
+	}
+	for _, test := range tests {
+		got, ok := normalizeURL(test.input)
+		if got != test.want || ok != test.ok {
+			t.Errorf("normalizeURL(%q) = (%q, %v), want (%q, %v)", test.input, got, ok, test.want, test.ok)
+		}
+		if ok != validURL(test.input) {
+			t.Errorf("validURL(%q) = %v, want %v", test.input, !ok, ok)
+		}
+	}
+}
+
+func TestImportNormalizesURLsAndRejectsDangerousSchemes(t *testing.T) {
+	flamePath := filepath.Join(t.TempDir(), "flame-urls.sqlite")
+	flame, err := sql.Open("sqlite", flamePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer flame.Close()
+	statements := []string{
+		`CREATE TABLE apps (name TEXT, url TEXT, icon TEXT, isPinned INTEGER, orderId INTEGER, isPublic INTEGER, description TEXT)`,
+		`CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT, isPinned INTEGER, orderId INTEGER, isPublic INTEGER)`,
+		`CREATE TABLE bookmarks (name TEXT, url TEXT, categoryId INTEGER, icon TEXT, isPublic INTEGER, orderId INTEGER)`,
+		`INSERT INTO apps(name, url, icon, isPinned, orderId, isPublic, description) VALUES ('Jellyfin', ' jellyfin.lan:8096 ', '', 0, 0, 1, '')`,
+		`INSERT INTO apps(name, url, icon, isPinned, orderId, isPublic, description) VALUES ('PlainHTTP', 'http://plain.example.com', '', 0, 0, 1, '')`,
+		`INSERT INTO apps(name, url, icon, isPinned, orderId, isPublic, description) VALUES ('Secure', 'https://secure.example.com', '', 0, 0, 1, '')`,
+		`INSERT INTO apps(name, url, icon, isPinned, orderId, isPublic, description) VALUES ('Dup', 'dup.example.com', '', 0, 0, 1, '')`,
+		`INSERT INTO apps(name, url, icon, isPinned, orderId, isPublic, description) VALUES ('Dup', ' http://dup.example.com ', '', 0, 0, 1, '')`,
+		`INSERT INTO apps(name, url, icon, isPinned, orderId, isPublic, description) VALUES ('JS', 'javascript:alert(1)', '', 0, 0, 1, '')`,
+		`INSERT INTO apps(name, url, icon, isPinned, orderId, isPublic, description) VALUES ('Data', 'data:text/html,hi', '', 0, 0, 1, '')`,
+		`INSERT INTO apps(name, url, icon, isPinned, orderId, isPublic, description) VALUES ('FTP', 'ftp://example.com/file', '', 0, 0, 1, '')`,
+		`INSERT INTO apps(name, url, icon, isPinned, orderId, isPublic, description) VALUES ('File', 'file:///etc/passwd', '', 0, 0, 1, '')`,
+		`INSERT INTO bookmarks(name, url, categoryId, icon, isPublic, orderId) VALUES ('Wiki', 'wiki.lan:8080/wiki', 0, '', 1, 0)`,
+		`INSERT INTO bookmarks(name, url, categoryId, icon, isPublic, orderId) VALUES ('Wiki', 'http://wiki.lan:8080/wiki', 0, '', 1, 0)`,
+		`INSERT INTO bookmarks(name, url, categoryId, icon, isPublic, orderId) VALUES ('BadBookmark', 'javascript:alert(1)', 0, '', 1, 0)`,
+	}
+	for _, statement := range statements {
+		if _, err := flame.Exec(statement); err != nil {
+			t.Fatalf("seed Flame database: %v", err)
+		}
+	}
+
+	target, err := store.OpenSQLite(filepath.Join(t.TempDir(), "blackflame.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	ctx := context.Background()
+	if err := store.Migrate(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureDefaults(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	result, err := Import(ctx, target, flamePath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Apps != 4 || result.Bookmarks != 1 || result.Skipped != 7 {
+		t.Fatalf("unexpected import result: %+v", result)
+	}
+	cfg, err := store.LoadConfig(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	urls := map[string]string{}
+	for _, board := range cfg.Boards {
+		for _, section := range board.Sections {
+			for _, item := range section.Items {
+				urls[item.Name] = item.URL
+			}
+		}
+	}
+	wantURLs := map[string]string{
+		"Jellyfin":  "http://jellyfin.lan:8096",
+		"PlainHTTP": "http://plain.example.com",
+		"Secure":    "https://secure.example.com",
+		"Dup":       "http://dup.example.com",
+		"Wiki":      "http://wiki.lan:8080/wiki",
+	}
+	if len(urls) != len(wantURLs) {
+		t.Fatalf("imported items = %v, want %v", urls, wantURLs)
+	}
+	for name, want := range wantURLs {
+		if got := urls[name]; got != want {
+			t.Errorf("imported %s URL = %q, want %q", name, got, want)
+		}
 	}
 }
 
