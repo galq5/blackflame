@@ -94,6 +94,14 @@ func dockerItems(container dockerContainer) []config.DiscoveredItem {
 	if len(container.Names) > 0 {
 		containerName = strings.TrimPrefix(container.Names[0], "/")
 	}
+	// Container IDs change when a container is recreated (for example after
+	// an image update), while the container name stays stable. Key discovered
+	// items on the name so recreations update the same tile and preserve
+	// overrides; fall back to the ID only when Docker reports no name.
+	identity := containerName
+	if identity == "" {
+		identity = container.ID
+	}
 
 	var items []config.DiscoveredItem
 	for index, rawURL := range urls {
@@ -112,7 +120,7 @@ func dockerItems(container dockerContainer) []config.DiscoveredItem {
 		group := pick(groups, index, "Docker")
 		items = append(items, config.DiscoveredItem{
 			Source:     config.SourceDocker,
-			ExternalID: container.ID + ":" + strconv.Itoa(index),
+			ExternalID: identity + ":" + strconv.Itoa(index),
 			Name:       name,
 			URL:        rawURL,
 			Icon:       icon,

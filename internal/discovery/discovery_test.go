@@ -16,6 +16,7 @@ import (
 
 	"github.com/galq/blackflame/internal/config"
 	"github.com/galq/blackflame/internal/metrics"
+	"github.com/galq/blackflame/internal/store"
 )
 
 func TestDiscoverDockerLabels(t *testing.T) {
@@ -65,6 +66,114 @@ func TestDiscoverDockerLabels(t *testing.T) {
 	}
 	if items[2].Name != "Legacy" || items[2].URL != "https://legacy.example.com" {
 		t.Fatalf("unexpected legacy item: %+v", items[2])
+	}
+	if items[0].ExternalID != "immich:0" || items[1].ExternalID != "immich:1" || items[2].ExternalID != "ignored:0" {
+		t.Fatalf("unexpected external IDs: %+v", items)
+	}
+}
+
+func TestDockerExternalIDUsesContainerNameAcrossRecreation(t *testing.T) {
+	labels := map[string]string{
+		"blackflame.enable": "true",
+		"blackflame.url":    "https://photos.example.com;https://photos2.example.com",
+	}
+	before := dockerItems(dockerContainer{ID: "old-container-id", Names: []string{"/immich"}, Labels: labels})
+	after := dockerItems(dockerContainer{ID: "new-container-id", Names: []string{"/immich"}, Labels: labels})
+	if len(before) != 2 || len(after) != 2 {
+		t.Fatalf("expected two items for each container: before=%+v after=%+v", before, after)
+	}
+	for i := range before {
+		if before[i].ExternalID != after[i].ExternalID {
+			t.Fatalf("recreated container changed external ID: %q != %q", before[i].ExternalID, after[i].ExternalID)
+		}
+	}
+	if before[0].ExternalID != "immich:0" || before[1].ExternalID != "immich:1" {
+		t.Fatalf("unexpected external IDs: %+v", before)
+	}
+}
+
+func TestDockerExternalIDFallsBackToContainerIDWithoutName(t *testing.T) {
+	items := dockerItems(dockerContainer{
+		ID: "container-id",
+		Labels: map[string]string{
+			"blackflame.enable": "true",
+			"blackflame.url":    "https://example.com",
+		},
+	})
+	if len(items) != 1 || items[0].ExternalID != "container-id:0" {
+		t.Fatalf("expected ID-based fallback key, got %+v", items)
+	}
+}
+
+func TestDockerRecreationPreservesEditedOverride(t *testing.T) {
+	db, err := store.OpenSQLite(filepath.Join(t.TempDir(), "docker.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	if err := store.Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+
+	labels := map[string]string{
+		"blackflame.enable": "true",
+		"blackflame.url":    "https://photos.example.com",
+	}
+	before := dockerItems(dockerContainer{ID: "old-container-id", Names: []string{"/immich"}, Labels: labels})
+	if _, err := store.UpsertDiscovered(ctx, db, config.SourceDocker, before); err != nil {
+		t.Fatal(err)
+	}
+
+	var boardID, sectionID, itemID int64
+	if err := db.QueryRowContext(ctx, `
+		SELECT board_id, section_id, id FROM items
+		WHERE source = ? AND external_id = ?`, config.SourceDocker, "immich:0").Scan(&boardID, &sectionID, &itemID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateItem(ctx, db, itemID, store.ItemInput{
+		BoardID: boardID, SectionID: sectionID, Kind: "app", Name: "My Immich",
+		URL: "https://photos.example.com", Public: true, CheckEnabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO status_latest(item_key, up, status_code, latency_ms, checked_at)
+		VALUES (?, 1, 200, 10, '2026-01-02T03:04:05Z')`,
+		"discovered:"+config.SourceDocker+":immich:0"); err != nil {
+		t.Fatal(err)
+	}
+
+	after := dockerItems(dockerContainer{ID: "new-container-id", Names: []string{"/immich"}, Labels: labels})
+	if _, err := store.UpsertDiscovered(ctx, db, config.SourceDocker, after); err != nil {
+		t.Fatal(err)
+	}
+
+	var count int
+	if err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM items
+		WHERE source = ? AND external_id = ?`, config.SourceDocker, "immich:0").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("recreated container left %d items for immich:0, want 1", count)
+	}
+	var name string
+	var override int
+	if err := db.QueryRowContext(ctx, `
+		SELECT name, is_override FROM items WHERE id = ?`, itemID).Scan(&name, &override); err != nil {
+		t.Fatal(err)
+	}
+	if name != "My Immich" || override != 1 {
+		t.Fatalf("edited override did not survive recreation: name=%q override=%d", name, override)
+	}
+	if err := db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM status_latest
+		WHERE item_key = ?`, "discovered:"+config.SourceDocker+":immich:0").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("recreation deleted the surviving item's status row")
 	}
 }
 

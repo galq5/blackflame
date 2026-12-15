@@ -376,6 +376,103 @@ func TestDiscoveryUpsertReportsStaleCleanup(t *testing.T) {
 	}
 }
 
+func TestDiscoveryUpsertCleansStaleStatusRows(t *testing.T) {
+	db, cleanup := testDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{
+		{Source: config.SourceDocker, ExternalID: "immich:0", Name: "Immich", URL: "https://immich.example", Group: "Docker"},
+		{Source: config.SourceDocker, ExternalID: "keep:0", Name: "Keep", URL: "https://keep.example", Group: "Docker"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var boardID, sectionID, keepID int64
+	if err := db.QueryRowContext(ctx, `
+		SELECT board_id, section_id, id FROM items
+		WHERE source = ? AND external_id = ?`, config.SourceDocker, "keep:0").Scan(&boardID, &sectionID, &keepID); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateItem(ctx, db, keepID, ItemInput{
+		BoardID: boardID, SectionID: sectionID, Kind: "app", Name: "Kept Override",
+		URL: "https://keep.example", Public: true, CheckEnabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	statusKeys := []string{
+		"discovered:docker:immich:0",
+		"discovered:docker:keep:0",
+		"discovered:docker:orphan:0",
+		"discovered:docker:new:0",
+		"discovered:kubernetes:media/photos:0",
+		"item:1",
+		"yaml:home:app:foo",
+	}
+	for _, key := range statusKeys {
+		if _, err := db.ExecContext(ctx, `
+			INSERT INTO status_latest(item_key, up, status_code, latency_ms, checked_at)
+			VALUES (?, 1, 200, 10, '2026-01-02T03:04:05Z')`, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// immich:0 and the orphan row are stale; the override keeps its key, new
+	// items keep theirs, and other sources/manual/YAML keys must be preserved.
+	if _, err := UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{
+		{Source: config.SourceDocker, ExternalID: "new:0", Name: "New", URL: "https://new.example", Group: "Docker"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertStatusKeys(t, db,
+		"discovered:docker:keep:0",
+		"discovered:docker:new:0",
+		"discovered:kubernetes:media/photos:0",
+		"item:1",
+		"yaml:home:app:foo",
+	)
+
+	// An empty discovery run removes non-overridden items and their statuses
+	// while leaving the override and unrelated keys intact.
+	if _, err := UpsertDiscovered(ctx, db, config.SourceDocker, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertStatusKeys(t, db,
+		"discovered:docker:keep:0",
+		"discovered:kubernetes:media/photos:0",
+		"item:1",
+		"yaml:home:app:foo",
+	)
+}
+
+func assertStatusKeys(t *testing.T, db *sql.DB, want ...string) {
+	t.Helper()
+	rows, err := db.Query(`SELECT item_key FROM status_latest ORDER BY item_key`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, key)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("status_latest keys = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("status_latest keys = %v, want %v", got, want)
+		}
+	}
+}
+
 func TestMergeDiscoveredDoesNotMutateBase(t *testing.T) {
 	base := config.Default()
 	base.Boards = []config.Board{{Slug: "home", Name: "Home", Sections: []config.Section{{Name: "Apps"}}}}

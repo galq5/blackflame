@@ -189,6 +189,22 @@ func deleteStaleDiscovered(ctx context.Context, tx *sql.Tx, source string, seen 
 	if err != nil {
 		return false, err
 	}
+
+	// Status keys for discovered items are "discovered:<source>:<externalID>".
+	// Drop snapshots for keys this source no longer has items for, while
+	// leaving overrides, other discovery sources, manual items and YAML keys
+	// untouched.
+	prefix := "discovered:" + source + ":"
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM status_latest
+		WHERE substr(item_key, 1, length(?)) = ?
+		  AND item_key NOT IN (
+			SELECT 'discovered:' || source || ':' || external_id
+			FROM items
+			WHERE source = ? AND external_id IS NOT NULL AND external_id <> ''
+		  )`, prefix, prefix, source); err != nil {
+		return false, err
+	}
 	return affected > 0, nil
 }
 
