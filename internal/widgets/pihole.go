@@ -5,12 +5,38 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/galq/blackflame/internal/config"
 )
+
+const piholeLogoutTimeout = 5 * time.Second
+
+// logoutPiHole releases a Pi-hole v6 API session. Pi-hole only allows a small
+// number of concurrent sessions, so cleanup must run even when the widget
+// refresh context has been canceled or its deadline exceeded.
+func logoutPiHole(ctx context.Context, client *http.Client, base, sid string) {
+	if sid == "" {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), piholeLogoutTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cleanupCtx, http.MethodDelete, base+"/api/auth", nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("X-FTL-SID", sid)
+	resp, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
+}
 
 type PiHoleData struct {
 	Queries        int64   `json:"queries"`
@@ -78,7 +104,9 @@ func fetchPiHole(ctx context.Context, cfg *config.PiHoleWidget) (any, error) {
 	if sid != "" {
 		headers["X-FTL-SID"] = sid
 	}
-	if err := getJSON(ctx, client, base+"/api/stats/summary", headers, &v6); err == nil {
+	summaryErr := getJSON(ctx, client, base+"/api/stats/summary", headers, &v6)
+	logoutPiHole(ctx, client, base, sid)
+	if summaryErr == nil {
 		return PiHoleData{
 			Queries:        v6.Queries.Total,
 			Blocked:        v6.Queries.Blocked,

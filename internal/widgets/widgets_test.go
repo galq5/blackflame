@@ -2,11 +2,14 @@ package widgets
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,6 +40,195 @@ func TestPiHoleV5(t *testing.T) {
 	pi := data.(PiHoleData)
 	if pi.Queries != 100 || pi.Blocked != 20 || pi.PercentBlocked != 20 || pi.DomainsBlocked != 1000 {
 		t.Fatalf("unexpected Pi-hole data: %+v", pi)
+	}
+}
+
+const testPiHoleSecret = "test-pihole-secret"
+
+type fakePiHole struct {
+	mu            sync.Mutex
+	secret        string
+	sessions      map[string]bool
+	nextSID       int
+	logins        int
+	logouts       int
+	v5Requests    int
+	maxActive     int
+	summaryStatus int
+	summaryCancel context.CancelFunc
+}
+
+func newFakePiHole(secret string) *fakePiHole {
+	return &fakePiHole{secret: secret, sessions: map[string]bool{}}
+}
+
+func (f *fakePiHole) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/api/auth":
+		var body struct {
+			Password string `json:"password"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		f.mu.Lock()
+		if body.Password != f.secret {
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if len(f.sessions) >= 16 {
+			f.mu.Unlock()
+			http.Error(w, "API seats exceeded", http.StatusTooManyRequests)
+			return
+		}
+		f.nextSID++
+		sid := fmt.Sprintf("sid-%d", f.nextSID)
+		f.sessions[sid] = true
+		f.logins++
+		if active := len(f.sessions); active > f.maxActive {
+			f.maxActive = active
+		}
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"session":{"sid":%q}}`, sid)
+	case r.Method == http.MethodDelete && r.URL.Path == "/api/auth":
+		sid := r.Header.Get("X-FTL-SID")
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if sid == "" || !f.sessions[sid] {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		delete(f.sessions, sid)
+		f.logouts++
+		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodGet && r.URL.Path == "/api/stats/summary":
+		sid := r.Header.Get("X-FTL-SID")
+		f.mu.Lock()
+		valid := sid != "" && f.sessions[sid]
+		status := f.summaryStatus
+		if status == 0 {
+			status = http.StatusOK
+		}
+		cancel := f.summaryCancel
+		f.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if !valid {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			return
+		}
+		_, _ = io.WriteString(w, `{"queries":{"total":250,"blocked":50,"percent_blocked":20},"gravity":{"domains_being_blocked":5000},"status":"enabled"}`)
+	case r.Method == http.MethodGet && r.URL.Path == "/admin/api.php":
+		if f.secret != "" && r.URL.Query().Get("auth") != f.secret {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		f.mu.Lock()
+		f.v5Requests++
+		f.mu.Unlock()
+		_, _ = io.WriteString(w, `{"dns_queries_today":100,"ads_blocked_today":20,"ads_percentage_today":20,"domains_being_blocked":1000,"status":"enabled"}`)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (f *fakePiHole) snapshot() (active, logins, logouts, v5Requests, maxActive int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.sessions), f.logins, f.logouts, f.v5Requests, f.maxActive
+}
+
+func TestPiHoleV6ReleasesSessions(t *testing.T) {
+	t.Setenv("BLACKFLAME_TEST_PIHOLE_SECRET", testPiHoleSecret)
+	fake := newFakePiHole(testPiHoleSecret)
+	server := httptest.NewServer(fake)
+	defer server.Close()
+
+	cfg := &config.PiHoleWidget{
+		URL:    server.URL,
+		Secret: config.SecretRef{Env: "BLACKFLAME_TEST_PIHOLE_SECRET"},
+	}
+	for i := 0; i < 20; i++ {
+		data, err := fetchPiHole(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("refresh %d failed: %v", i, err)
+		}
+		pi := data.(PiHoleData)
+		if pi.Queries != 250 || pi.Blocked != 50 || pi.PercentBlocked != 20 || pi.DomainsBlocked != 5000 || pi.Status != "enabled" {
+			t.Fatalf("refresh %d: unexpected Pi-hole data: %+v", i, pi)
+		}
+	}
+
+	active, logins, logouts, v5Requests, maxActive := fake.snapshot()
+	if active != 0 {
+		t.Fatalf("Pi-hole sessions leaked: %d active", active)
+	}
+	if logins != 20 || logouts != 20 {
+		t.Fatalf("expected all sessions logged out, got logins=%d logouts=%d", logins, logouts)
+	}
+	if maxActive > 1 {
+		t.Fatalf("expected at most one active session, got %d", maxActive)
+	}
+	if v5Requests != 0 {
+		t.Fatalf("unexpected v5 fallback requests: %d", v5Requests)
+	}
+}
+
+func TestPiHoleV6LogsOutOnSummaryErrorAndFallsBackToV5(t *testing.T) {
+	t.Setenv("BLACKFLAME_TEST_PIHOLE_SECRET", testPiHoleSecret)
+	fake := newFakePiHole(testPiHoleSecret)
+	fake.summaryStatus = http.StatusInternalServerError
+	server := httptest.NewServer(fake)
+	defer server.Close()
+
+	data, err := fetchPiHole(context.Background(), &config.PiHoleWidget{
+		URL:    server.URL,
+		Secret: config.SecretRef{Env: "BLACKFLAME_TEST_PIHOLE_SECRET"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pi := data.(PiHoleData)
+	if pi.Queries != 100 || pi.Blocked != 20 || pi.PercentBlocked != 20 || pi.DomainsBlocked != 1000 || pi.Status != "enabled" {
+		t.Fatalf("unexpected v5 fallback data: %+v", pi)
+	}
+
+	active, logins, logouts, v5Requests, _ := fake.snapshot()
+	if active != 0 || logins != 1 || logouts != 1 {
+		t.Fatalf("session leaked after summary error: active=%d logins=%d logouts=%d", active, logins, logouts)
+	}
+	if v5Requests != 1 {
+		t.Fatalf("expected one v5 fallback request, got %d", v5Requests)
+	}
+}
+
+func TestPiHoleV6LogsOutWhenRefreshContextCanceled(t *testing.T) {
+	t.Setenv("BLACKFLAME_TEST_PIHOLE_SECRET", testPiHoleSecret)
+	fake := newFakePiHole(testPiHoleSecret)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fake.summaryCancel = cancel
+	server := httptest.NewServer(fake)
+	defer server.Close()
+
+	if _, err := fetchPiHole(ctx, &config.PiHoleWidget{
+		URL:    server.URL,
+		Secret: config.SecretRef{Env: "BLACKFLAME_TEST_PIHOLE_SECRET"},
+	}); err == nil {
+		t.Fatal("expected fetch to fail with canceled context")
+	}
+
+	active, logins, logouts, _, _ := fake.snapshot()
+	if active != 0 || logins != 1 || logouts != 1 {
+		t.Fatalf("session leaked after canceled refresh: active=%d logins=%d logouts=%d", active, logins, logouts)
 	}
 }
 
