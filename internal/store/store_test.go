@@ -137,7 +137,7 @@ func TestDiscoveryUpsertAndOverride(t *testing.T) {
 	db, cleanup := testDB(t)
 	defer cleanup()
 	ctx := context.Background()
-	if err := UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{{
+	if _, err := UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{{
 		Source:     config.SourceDocker,
 		ExternalID: "abc:0",
 		Name:       "Discovered",
@@ -173,7 +173,7 @@ func TestDiscoveryUpsertAndOverride(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{{
+	if _, err := UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{{
 		Source:     config.SourceDocker,
 		ExternalID: "abc:0",
 		Name:       "Discovery Name",
@@ -194,6 +194,185 @@ func TestDiscoveryUpsertAndOverride(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestDiscoveryUpsertReportsChanges(t *testing.T) {
+	db, cleanup := testDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	item := config.DiscoveredItem{
+		Source:     config.SourceDocker,
+		ExternalID: "abc:0",
+		Name:       "Discovered",
+		URL:        "https://discovered.example",
+		Icon:       "docker",
+		Group:      "Docker",
+	}
+
+	changed, err := UpsertDiscovered(ctx, db, config.SourceDocker, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Fatal("empty cleanup reported a change")
+	}
+
+	changed, err = UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{item})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("insert did not report a change")
+	}
+
+	changed, err = UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{item})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Fatal("unchanged sync reported a change")
+	}
+
+	renamed := item
+	renamed.Name = "Renamed"
+	changed, err = UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{renamed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("update did not report a change")
+	}
+
+	changed, err = UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{renamed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Fatal("unchanged sync after update reported a change")
+	}
+
+	moved := renamed
+	moved.Group = "Media"
+	moved.Hidden = true
+	changed, err = UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{moved})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("group and visibility update did not report a change")
+	}
+
+	changed, err = UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{moved})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Fatal("unchanged sync after move reported a change")
+	}
+
+	var boardID, sectionID, itemID int64
+	if err := db.QueryRowContext(ctx,
+		`SELECT board_id, section_id, id FROM items WHERE source = ? AND external_id = ?`,
+		config.SourceDocker, "abc:0").Scan(&boardID, &sectionID, &itemID); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateItem(ctx, db, itemID, ItemInput{
+		BoardID: boardID, SectionID: sectionID, Kind: "app", Name: "User name",
+		URL: moved.URL, Icon: moved.Icon, Public: true, Hidden: moved.Hidden, CheckEnabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err = UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{moved})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Fatal("refreshing an unchanged override group reported a change")
+	}
+
+	regrouped := moved
+	regrouped.Group = "Media 2"
+	changed, err = UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{regrouped})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("override group refresh did not report a change")
+	}
+
+	changed, err = UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{regrouped})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Fatal("unchanged sync after override group refresh reported a change")
+	}
+}
+
+func TestDiscoveryUpsertReportsStaleCleanup(t *testing.T) {
+	db, cleanup := testDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	items := []config.DiscoveredItem{
+		{Source: config.SourceDocker, ExternalID: "one", Name: "One", URL: "https://one.example", Group: "Docker"},
+		{Source: config.SourceDocker, ExternalID: "two", Name: "Two", URL: "https://two.example", Group: "Docker"},
+	}
+	changed, err := UpsertDiscovered(ctx, db, config.SourceDocker, items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("insert did not report a change")
+	}
+
+	changed, err = UpsertDiscovered(ctx, db, config.SourceDocker, items[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("stale cleanup did not report a change")
+	}
+
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items WHERE source = ?`, config.SourceDocker).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 item after stale cleanup, got %d", count)
+	}
+
+	changed, err = UpsertDiscovered(ctx, db, config.SourceDocker, items[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Fatal("unchanged sync after stale cleanup reported a change")
+	}
+
+	changed, err = UpsertDiscovered(ctx, db, config.SourceDocker, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("disabling cleanup did not report a change")
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM items WHERE source = ?`, config.SourceDocker).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("expected no items after cleanup, got %d", count)
+	}
+
+	changed, err = UpsertDiscovered(ctx, db, config.SourceDocker, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Fatal("empty cleanup after deletion reported a change")
 	}
 }
 
@@ -337,7 +516,7 @@ func TestLoadDiscoveredItemsKeepsItemConfig(t *testing.T) {
 	defer cleanup()
 	ctx := context.Background()
 
-	if err := UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{{
+	if _, err := UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{{
 		Source:     config.SourceDocker,
 		ExternalID: "cfg:1",
 		Name:       "Configured",
@@ -386,7 +565,7 @@ func TestDiscoveryCleanupWithNoItemsDoesNotCreateBoard(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `DELETE FROM boards`); err != nil {
 		t.Fatal(err)
 	}
-	if err := UpsertDiscovered(ctx, db, config.SourceDocker, nil); err != nil {
+	if _, err := UpsertDiscovered(ctx, db, config.SourceDocker, nil); err != nil {
 		t.Fatal(err)
 	}
 	var boards int

@@ -616,6 +616,6 @@ type discoverySink struct {
 	db *sql.DB
 }
 
-func (s discoverySink) UpsertDiscovered(ctx context.Context, source string, items []config.DiscoveredItem) error {
+func (s discoverySink) UpsertDiscovered(ctx context.Context, source string, items []config.DiscoveredItem) (bool, error) {
 	return store.UpsertDiscovered(ctx, s.db, source, items)
 }

@@ -1504,7 +1504,7 @@ async function load() {
     applyTheme();
     render();
     document.title = `${currentBoard()?.name || branding().name} · ${branding().name}`;
-    connectEvents();
+    if (!state.eventSource) connectEvents();
     startPolling();
     loadWeather();
     loadWidgets();

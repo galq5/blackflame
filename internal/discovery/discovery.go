@@ -22,7 +22,9 @@ func (e *PartialError) Error() string { return e.Err.Error() }
 func (e *PartialError) Unwrap() error { return e.Err }
 
 type Sink interface {
-	UpsertDiscovered(ctx context.Context, source string, items []config.DiscoveredItem) error
+	// UpsertDiscovered persists discovered items and reports whether any rows
+	// were inserted, actually updated, or deleted.
+	UpsertDiscovered(ctx context.Context, source string, items []config.DiscoveredItem) (bool, error)
 }
 
 type SourceStatus struct {
@@ -142,7 +144,8 @@ func (m *Manager) syncSourceState(ctx context.Context, source string, enabled bo
 	if m.sink == nil {
 		return
 	}
-	if err := m.sink.UpsertDiscovered(ctx, source, nil); err != nil {
+	changed, err := m.sink.UpsertDiscovered(ctx, source, nil)
+	if err != nil {
 		m.mu.Lock()
 		m.disabledCleaned[source] = false
 		m.mu.Unlock()
@@ -160,7 +163,7 @@ func (m *Manager) syncSourceState(ctx context.Context, source string, enabled bo
 		m.status.Kubernetes.Error = ""
 	}
 	m.mu.Unlock()
-	if m.onChange != nil {
+	if changed {
 		m.notifyChange()
 	}
 	m.logger.Info("discovery disabled; removed non-overridden items", "source", source)
@@ -218,22 +221,22 @@ func (m *Manager) finish(ctx context.Context, source string, items []config.Disc
 		status.Error = hardErr.Error()
 		m.metrics.IncDiscoveryError()
 		m.logger.Warn("discovery failed", "source", source, "error", hardErr)
+	} else if changed, upsertErr := m.sink.UpsertDiscovered(ctx, source, items); upsertErr != nil {
+		status.Error = upsertErr.Error()
+		hardErr = upsertErr
+		m.metrics.IncDiscoveryError()
+		m.logger.Warn("discovery upsert failed", "source", source, "error", upsertErr)
 	} else {
-		if upsertErr := m.sink.UpsertDiscovered(ctx, source, items); upsertErr != nil {
-			status.Error = upsertErr.Error()
-			hardErr = upsertErr
+		status.LastSync = time.Now().UTC()
+		if partial != nil {
+			status.Error = partial.Error()
 			m.metrics.IncDiscoveryError()
-			m.logger.Warn("discovery upsert failed", "source", source, "error", upsertErr)
-		} else {
-			status.LastSync = time.Now().UTC()
-			if partial != nil {
-				status.Error = partial.Error()
-				m.metrics.IncDiscoveryError()
-				m.logger.Warn("discovery completed with partial errors", "source", source, "error", partial)
-			}
-			m.notifyChange()
-			m.logger.Info("discovery complete", "source", source, "items", len(items))
+			m.logger.Warn("discovery completed with partial errors", "source", source, "error", partial)
 		}
+		if changed {
+			m.notifyChange()
+		}
+		m.logger.Info("discovery complete", "source", source, "items", len(items))
 	}
 	m.mu.Lock()
 	var previous SourceStatus

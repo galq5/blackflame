@@ -13,13 +13,15 @@ import (
 
 // UpsertDiscovered writes normalized discovery results into the runtime items
 // table. Items edited by a user are marked as overrides and are not overwritten.
-func UpsertDiscovered(ctx context.Context, db *sql.DB, source string, items []config.DiscoveredItem) error {
+// It reports whether any rows were inserted, actually updated, or deleted.
+func UpsertDiscovered(ctx context.Context, db *sql.DB, source string, items []config.DiscoveredItem) (bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin discovery upsert: %w", err)
+		return false, fmt.Errorf("begin discovery upsert: %w", err)
 	}
 	defer tx.Rollback()
 
+	changed := false
 	var boardID int64
 	seen := make([]string, 0, len(items))
 	for _, item := range items {
@@ -29,7 +31,7 @@ func UpsertDiscovered(ctx context.Context, db *sql.DB, source string, items []co
 		if boardID == 0 {
 			boardID, err = ensureHomeBoard(ctx, tx)
 			if err != nil {
-				return err
+				return false, err
 			}
 		}
 		group := strings.TrimSpace(item.Group)
@@ -38,14 +40,27 @@ func UpsertDiscovered(ctx context.Context, db *sql.DB, source string, items []co
 		}
 		sectionID, err := ensureSection(ctx, tx, boardID, group)
 		if err != nil {
-			return err
+			return false, err
 		}
 
-		var existingID int64
-		var overridden int
+		var (
+			existingID        int64
+			overridden        int
+			existingBoardID   int64
+			existingSectionID sql.NullInt64
+			existingName      string
+			existingURL       string
+			existingIcon      string
+			existingHidden    int
+			existingGroup     string
+		)
 		err = tx.QueryRowContext(ctx, `
-			SELECT id, is_override FROM items
-			WHERE source = ? AND external_id = ?`, source, item.ExternalID).Scan(&existingID, &overridden)
+			SELECT id, is_override, board_id, section_id, name, url, icon, is_hidden, group_name
+			FROM items
+			WHERE source = ? AND external_id = ?`, source, item.ExternalID).Scan(
+			&existingID, &overridden, &existingBoardID, &existingSectionID,
+			&existingName, &existingURL, &existingIcon, &existingHidden, &existingGroup,
+		)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			if _, err := tx.ExecContext(ctx, `
@@ -58,45 +73,60 @@ func UpsertDiscovered(ctx context.Context, db *sql.DB, source string, items []co
 				boardID, sectionID, item.Name, item.URL, item.Icon, boolInt(item.Hidden),
 				source, item.ExternalID, group, sectionID,
 			); err != nil {
-				return fmt.Errorf("insert discovered item %s: %w", item.ExternalID, err)
+				return false, fmt.Errorf("insert discovered item %s: %w", item.ExternalID, err)
 			}
+			changed = true
 		case err != nil:
-			return fmt.Errorf("lookup discovered item %s: %w", item.ExternalID, err)
+			return false, fmt.Errorf("lookup discovered item %s: %w", item.ExternalID, err)
 		case overridden == 1:
 			// Preserve the user's edits; only refresh the group label.
-			if _, err := tx.ExecContext(ctx, `UPDATE items SET group_name = ? WHERE id = ?`, group, existingID); err != nil {
-				return fmt.Errorf("refresh discovered item group: %w", err)
+			if existingGroup != group {
+				if _, err := tx.ExecContext(ctx, `UPDATE items SET group_name = ? WHERE id = ?`, group, existingID); err != nil {
+					return false, fmt.Errorf("refresh discovered item group: %w", err)
+				}
+				changed = true
 			}
 		default:
-			// Moving an item into a different section must also move it to
-			// the end of that section; keeping the old sort_order collides
-			// with the target section's ordering.
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE items SET
-					board_id = ?, section_id = ?, name = ?, url = ?, icon = ?,
-					is_hidden = ?, group_name = ?,
-					sort_order = CASE
-						WHEN section_id = ? THEN items.sort_order
-						ELSE COALESCE((SELECT MAX(sort_order) FROM items WHERE section_id = ?), -1) + 1
-					END,
-					updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-				WHERE id = ?`,
-				boardID, sectionID, item.Name, item.URL, item.Icon, boolInt(item.Hidden), group,
-				sectionID, sectionID, existingID,
-			); err != nil {
-				return fmt.Errorf("update discovered item %s: %w", item.ExternalID, err)
+			if existingBoardID != boardID ||
+				!existingSectionID.Valid || existingSectionID.Int64 != sectionID ||
+				existingName != item.Name || existingURL != item.URL ||
+				existingIcon != item.Icon || existingHidden != boolInt(item.Hidden) ||
+				existingGroup != group {
+				// Moving an item into a different section must also move it to
+				// the end of that section; keeping the old sort_order collides
+				// with the target section's ordering.
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE items SET
+						board_id = ?, section_id = ?, name = ?, url = ?, icon = ?,
+						is_hidden = ?, group_name = ?,
+						sort_order = CASE
+							WHEN section_id = ? THEN items.sort_order
+							ELSE COALESCE((SELECT MAX(sort_order) FROM items WHERE section_id = ?), -1) + 1
+						END,
+						updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+					WHERE id = ?`,
+					boardID, sectionID, item.Name, item.URL, item.Icon, boolInt(item.Hidden), group,
+					sectionID, sectionID, existingID,
+				); err != nil {
+					return false, fmt.Errorf("update discovered item %s: %w", item.ExternalID, err)
+				}
+				changed = true
 			}
 		}
 		seen = append(seen, item.ExternalID)
 	}
 
-	if err := deleteStaleDiscovered(ctx, tx, source, seen); err != nil {
-		return err
+	staleChanged, err := deleteStaleDiscovered(ctx, tx, source, seen)
+	if err != nil {
+		return false, err
+	}
+	if staleChanged {
+		changed = true
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit discovery upsert: %w", err)
+		return false, fmt.Errorf("commit discovery upsert: %w", err)
 	}
-	return nil
+	return changed, nil
 }
 
 func ensureHomeBoard(ctx context.Context, tx *sql.Tx) (int64, error) {
@@ -134,21 +164,32 @@ func ensureSection(ctx context.Context, tx *sql.Tx, boardID int64, name string) 
 	return result.LastInsertId()
 }
 
-func deleteStaleDiscovered(ctx context.Context, tx *sql.Tx, source string, seen []string) error {
+func deleteStaleDiscovered(ctx context.Context, tx *sql.Tx, source string, seen []string) (bool, error) {
+	var (
+		result sql.Result
+		err    error
+	)
 	if len(seen) == 0 {
-		_, err := tx.ExecContext(ctx, `DELETE FROM items WHERE source = ? AND is_override = 0`, source)
-		return err
+		result, err = tx.ExecContext(ctx, `DELETE FROM items WHERE source = ? AND is_override = 0`, source)
+	} else {
+		placeholders := make([]string, len(seen))
+		args := make([]any, 0, len(seen)+1)
+		args = append(args, source)
+		for i, id := range seen {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		query := fmt.Sprintf(`DELETE FROM items WHERE source = ? AND is_override = 0 AND external_id NOT IN (%s)`, strings.Join(placeholders, ","))
+		result, err = tx.ExecContext(ctx, query, args...)
 	}
-	placeholders := make([]string, len(seen))
-	args := make([]any, 0, len(seen)+1)
-	args = append(args, source)
-	for i, id := range seen {
-		placeholders[i] = "?"
-		args = append(args, id)
+	if err != nil {
+		return false, err
 	}
-	query := fmt.Sprintf(`DELETE FROM items WHERE source = ? AND is_override = 0 AND external_id NOT IN (%s)`, strings.Join(placeholders, ","))
-	_, err := tx.ExecContext(ctx, query, args...)
-	return err
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
 }
 
 // LoadDiscoveredItems returns runtime discovery items for GitOps mode merging.

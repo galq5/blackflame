@@ -146,14 +146,16 @@ func TestDiscoverKubernetesIngress(t *testing.T) {
 }
 
 type captureSink struct {
-	calls int
-	items []config.DiscoveredItem
+	calls   int
+	items   []config.DiscoveredItem
+	changed bool
+	err     error
 }
 
-func (s *captureSink) UpsertDiscovered(_ context.Context, _ string, items []config.DiscoveredItem) error {
+func (s *captureSink) UpsertDiscovered(_ context.Context, _ string, items []config.DiscoveredItem) (bool, error) {
 	s.calls++
 	s.items = items
-	return nil
+	return s.changed, s.err
 }
 
 func TestFinishPreservesLastSuccessAndHandlesPartialErrors(t *testing.T) {
@@ -185,6 +187,62 @@ func TestFinishPreservesLastSuccessAndHandlesPartialErrors(t *testing.T) {
 	}
 	if sink.calls != 2 {
 		t.Fatalf("partial sync should upsert items, calls=%d", sink.calls)
+	}
+}
+
+func TestFinishNotifiesOnlyWhenRowsChanged(t *testing.T) {
+	sink := &captureSink{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	notifications := 0
+	manager := New(sink, logger, metrics.New(), func() *config.Config { return nil }, func(context.Context) {
+		notifications++
+	})
+
+	manager.finish(context.Background(), config.SourceDocker, []config.DiscoveredItem{{ExternalID: "one"}}, nil)
+	if notifications != 0 {
+		t.Fatalf("no-change sync notified %d time(s)", notifications)
+	}
+	status := manager.Status().Docker
+	if status.LastSync.IsZero() || status.Count != 1 || status.Error != "" {
+		t.Fatalf("no-change sync did not update status: %+v", status)
+	}
+
+	sink.changed = true
+	manager.finish(context.Background(), config.SourceDocker, []config.DiscoveredItem{{ExternalID: "two"}}, nil)
+	if notifications != 1 {
+		t.Fatalf("changed sync notified %d time(s), want 1", notifications)
+	}
+
+	sink.changed = true
+	sink.err = errors.New("write failed")
+	manager.finish(context.Background(), config.SourceDocker, []config.DiscoveredItem{{ExternalID: "three"}}, nil)
+	if notifications != 1 {
+		t.Fatalf("failed sync notified %d time(s), want 1", notifications)
+	}
+}
+
+func TestSyncSourceStateNotifiesOnlyWhenCleanupChanges(t *testing.T) {
+	sink := &captureSink{}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	notifications := 0
+	manager := New(sink, logger, metrics.New(), func() *config.Config { return nil }, func(context.Context) {
+		notifications++
+	})
+
+	manager.syncSourceState(context.Background(), config.SourceDocker, false)
+	if sink.calls != 1 || notifications != 0 {
+		t.Fatalf("no-change cleanup calls=%d notifications=%d, want 1/0", sink.calls, notifications)
+	}
+	manager.syncSourceState(context.Background(), config.SourceDocker, false)
+	if sink.calls != 1 {
+		t.Fatalf("disabled source cleanup repeated: calls=%d", sink.calls)
+	}
+
+	manager.syncSourceState(context.Background(), config.SourceDocker, true)
+	sink.changed = true
+	manager.syncSourceState(context.Background(), config.SourceDocker, false)
+	if sink.calls != 2 || notifications != 1 {
+		t.Fatalf("changed cleanup calls=%d notifications=%d, want 2/1", sink.calls, notifications)
 	}
 }
 
