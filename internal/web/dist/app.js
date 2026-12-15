@@ -1969,9 +1969,9 @@ document.addEventListener('drop', async (event) => {
   const items = [...(section.items || [])];
   const from = items.findIndex((item) => item.id === state.dragging.itemId);
   if (from < 0) return;
-  const [moved] = items.splice(from, 1);
   let to = targetTile ? items.findIndex((item) => item.id === Number(targetTile.dataset.itemId)) : items.length;
   if (to < 0) to = items.length;
+  const [moved] = items.splice(from, 1);
   items.splice(to, 0, moved);
   try {
     await api('api/v1/reorder/items', { method: 'POST', body: { sectionId: section.id, ids: items.map((item) => item.id) } });
