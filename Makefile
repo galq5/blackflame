@@ -7,7 +7,7 @@ LDFLAGS := -s -w \
 	-X github.com/galq/blackflame/internal/version.Commit=$(COMMIT) \
 	-X github.com/galq/blackflame/internal/version.BuildDate=$(BUILD_DATE)
 
-.PHONY: build test race vet fmt run validate import export backup docker clean cross
+.PHONY: build test test-js race vet fmt run validate import export backup docker smoke clean cross
 
 build:
 	mkdir -p bin
@@ -15,6 +15,9 @@ build:
 
 test:
 	go test ./...
+
+test-js:
+	node --test internal/web/tests/*.test.mjs
 
 race:
 	go test -race ./...
@@ -42,6 +45,9 @@ backup:
 
 docker:
 	docker build -t blackflame:dev .
+
+smoke: docker
+	./scripts/smoke-container.sh blackflame:dev
 
 cross:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BINARY)-linux-amd64 ./cmd/blackflame

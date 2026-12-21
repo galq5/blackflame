@@ -33,6 +33,19 @@ jobs:
         with:
           go-package: ./...
 
+  frontend:
+    name: Frontend tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Test frontend helpers
+        run: node --test internal/web/tests/*.test.mjs
+
   cross-build:
     name: Cross build ${{ matrix.goos }}/${{ matrix.goarch }}${{ matrix.goarm }}
     runs-on: ubuntu-latest
@@ -75,7 +88,10 @@ jobs:
         with:
           context: .
           push: false
+          load: true
           platforms: linux/amd64
           tags: blackflame:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Smoke test container (UI and GitOps)
+        run: ./scripts/smoke-container.sh blackflame:ci

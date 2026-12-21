@@ -1,5 +1,30 @@
 # Releasing
 
+## Pre-release checks
+
+Run the full local check suite before tagging:
+
+```sh
+make test
+make test-js
+make race
+make vet
+make smoke
+```
+
+`make smoke` builds the container and runs `scripts/smoke-container.sh`,
+which verifies UI mode (writable SQLite, login, item creation, export) and
+GitOps mode (read-only YAML, write rejection, read-only root filesystem). CI
+runs the same container smoke test on every push and pull request.
+
+## Upgrade notes
+
+The `.goreleaser.yaml` release header documents required upgrade notes in
+GitHub release bodies. Migration `00002` binds sessions to the active
+credential and invalidates pre-migration sessions once on first upgrade;
+users must log in again after upgrading. Keep this note in release notes
+until all supported upgrade paths include migration `00002`.
+
 Releases are cut by pushing a semver tag:
 
 ```sh

@@ -105,13 +105,15 @@ blackflame version
 
 ```sh
 make test      # go test ./...
+make test-js   # node --test frontend helper tests (Node optional)
 make race      # go test -race ./...
 make vet       # go vet ./...
 make build     # build bin/blackflame
 make docker    # build a local image
+make smoke     # build image and smoke-test UI + GitOps containers
 ```
 
-The frontend is plain HTML/CSS/ES modules under `internal/web/dist`, embedded with `go:embed`. It deliberately avoids a Node build step in 0.1. The API is frontend-agnostic, so a future Svelte or React migration can replace only that directory.
+The frontend is plain HTML/CSS/ES modules under `internal/web/dist`, embedded with `go:embed`. It deliberately avoids a Node build step at build or runtime. Node.js is only needed to run the optional frontend helper unit tests (`make test-js`). The API is frontend-agnostic, so a future Svelte or React migration can replace only that directory.
 
 ## Documentation
 

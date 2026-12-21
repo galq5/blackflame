@@ -56,3 +56,7 @@ changelog:
 release:
   draft: false
   prerelease: auto
+  header: |
+    ## Upgrade notes
+
+    - **Existing sessions are invalidated once:** the session-credential migration (`00002`) rejects sessions created before this release. Log in again after upgrading. This is intentional so a changed password cannot leave older sessions active.

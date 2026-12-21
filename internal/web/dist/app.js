@@ -1,3 +1,5 @@
+import { esc, reorderItems, safeURL } from './app-helpers.js';
+
 const BASE = document.querySelector('meta[name="base"]')?.content || '/';
 const API = (path) => BASE + String(path).replace(/^\/+/, '');
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -64,24 +66,6 @@ const state = {
   reloadTimer: null,
   themeVars: new Set(),
 };
-
-function esc(value) {
-  return String(value ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
-
-function safeURL(value) {
-  try {
-    const parsed = new URL(String(value || ''), window.location.origin);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : '#';
-  } catch {
-    return '#';
-  }
-}
 
 function safeDecode(value) {
   try { return decodeURIComponent(value); } catch { return value; }
@@ -2019,13 +2003,12 @@ document.addEventListener('drop', async (event) => {
     return;
   }
   const targetTile = event.target.closest('.tile');
-  const items = [...(section.items || [])];
-  const from = items.findIndex((item) => item.id === state.dragging.itemId);
-  if (from < 0) return;
-  let to = targetTile ? items.findIndex((item) => item.id === Number(targetTile.dataset.itemId)) : items.length;
-  if (to < 0) to = items.length;
-  const [moved] = items.splice(from, 1);
-  items.splice(to, 0, moved);
+  const items = reorderItems(
+    section.items || [],
+    state.dragging.itemId,
+    targetTile ? Number(targetTile.dataset.itemId) : null,
+  );
+  if (!items.some((item) => item.id === state.dragging.itemId)) return;
   try {
     await api('api/v1/reorder/items', { method: 'POST', body: { sectionId: section.id, ids: items.map((item) => item.id) } });
     await load();

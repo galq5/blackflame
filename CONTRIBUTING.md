@@ -7,13 +7,16 @@ Blackflame is a small, opinionated project. Keep changes focused and include tes
 Requirements:
 
 - Go 1.27 or newer.
-- No Node.js is required; the frontend is plain HTML/CSS/ES modules.
+- Node.js is optional and only used for frontend helper tests; the frontend is
+  plain HTML/CSS/ES modules and builds/runs without Node.
 
 ```sh
 make test
+make test-js
 make race
 make vet
 make build
+make smoke
 ```
 
 Run the dashboard locally:

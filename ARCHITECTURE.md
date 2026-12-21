@@ -306,7 +306,7 @@ Mutation responses in GitOps mode: `409 Conflict` with a message explaining that
 
 The frontend is an SPA embedded into the binary. The API is frontend-agnostic.
 
-**0.1 implementation:** a dependency-free ES module application under `internal/web/dist`. It uses plain HTML, CSS, and JavaScript, so the project has no Node build step and no runtime framework dependency. The initial payload is roughly 60 KB of uncompressed JavaScript and 18 KB of CSS. A future Svelte 5 + Vite or React 19 + Vite migration can replace only the embedded directory; the API and backend do not change.
+**0.1 implementation:** a dependency-free ES module application under `internal/web/dist`. It uses plain HTML, CSS, and JavaScript, so the project has no Node build step and no runtime framework dependency. Pure frontend helpers live in `dist/app-helpers.js` and have Node built-in tests under `internal/web/tests` (`make test-js`); Node is optional for development/CI only. The initial payload is roughly 60 KB of uncompressed JavaScript and 18 KB of CSS. A future Svelte 5 + Vite or React 19 + Vite migration can replace only the embedded directory; the API and backend do not change.
 
 Frontend architecture:
 
