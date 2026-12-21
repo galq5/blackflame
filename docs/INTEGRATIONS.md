@@ -93,5 +93,8 @@ widgets:
 ```
 
 VEVENT entries are supported, including recurring events (RRULE with common
-frequency, interval, count, until, BYDAY, BYMONTHDAY, and BYMONTH fields) and
-EXDATE exclusions. Occurrences are expanded into the configured time window.
+frequency, interval, count, until, BYDAY, BYMONTHDAY, BYMONTH, BYSETPOS, and
+WKST fields), RDATE additions, EXDATE exclusions, DURATION values, and
+RECURRENCE-ID moved or cancelled occurrences. Occurrences are expanded into
+the configured time window. Windows timezone identifiers from Outlook/Microsoft
+365 feeds are mapped to IANA zones alongside standard TZID values.

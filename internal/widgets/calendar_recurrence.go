@@ -33,24 +33,17 @@ func (d civilDate) equal(other civilDate) bool {
 	return d.year == other.year && d.month == other.month && d.day == other.day
 }
 
-func expandRecurringEvent(event *ics.VEvent, rule *ics.RecurrenceRule, summary, location string, start, end, now, until time.Time, maxEvents int) []CalendarEvent {
+func expandRecurringEvent(event *ics.VEvent, rule *ics.RecurrenceRule, summary, location string, timing eventTiming, exdates, rdates []time.Time, now, until time.Time, maxEvents int) []CalendarEvent {
 	if !supportedFrequency(rule.Freq) {
-		return singleCalendarEvent(summary, location, start, end, now)
+		return singleCalendarEvent(summary, location, timing.start, timing.end, now)
 	}
-	duration := end.Sub(start)
-	allDay := isDateOnlyProperty(event.GetProperty(ics.ComponentPropertyDtStart)) &&
-		isDateOnlyProperty(event.GetProperty(ics.ComponentPropertyDtEnd))
-	durationDays := 0
-	if allDay {
-		durationDays = int(civilDayNumber(dateOf(end)) - civilDayNumber(dateOf(start)))
-	}
+	start := timing.start
 	startDate := dateOf(start)
 	loc := start.Location()
 	untilLimit, hasUntil := ruleUntil(event, rule, loc)
 	if hasUntil && start.After(untilLimit) {
 		return nil
 	}
-	exdates, _ := event.GetExDates()
 
 	interval := rule.Interval
 	if interval <= 0 {
@@ -68,6 +61,7 @@ func expandRecurringEvent(event *ics.VEvent, rule *ics.RecurrenceRule, summary, 
 	results := make([]CalendarEvent, 0, maxEvents)
 	generated := 0
 	stepsLeft := maxRecurrenceSteps
+generate:
 	for period := 0; stepsLeft > 0; period++ {
 		stepsLeft--
 		dates, more := recurrencePeriodDates(rule, startDate, anchorWeek, period, interval, untilDate)
@@ -76,7 +70,7 @@ func expandRecurringEvent(event *ics.VEvent, rule *ics.RecurrenceRule, summary, 
 		}
 		for _, d := range dates {
 			if stepsLeft <= 0 {
-				return results
+				break generate
 			}
 			stepsLeft--
 			candidate := time.Date(d.year, d.month, d.day, start.Hour(), start.Minute(), start.Second(), start.Nanosecond(), loc)
@@ -84,25 +78,21 @@ func expandRecurringEvent(event *ics.VEvent, rule *ics.RecurrenceRule, summary, 
 				continue
 			}
 			if hasUntil && candidate.After(untilLimit) {
-				return results
+				break generate
 			}
 			if candidate.After(until) {
-				return results
+				break generate
 			}
 			if rule.Count > 0 {
 				if generated >= rule.Count {
-					return results
+					break generate
 				}
 				generated++
 			}
 			if isExcludedDate(candidate, exdates) {
 				continue
 			}
-			occEnd := candidate.Add(duration)
-			if allDay {
-				endDate := addDays(d, durationDays)
-				occEnd = time.Date(endDate.year, endDate.month, endDate.day, start.Hour(), start.Minute(), start.Second(), start.Nanosecond(), loc)
-			}
+			occEnd := timing.occurrenceEnd(candidate)
 			if occEnd.Before(now) {
 				continue
 			}
@@ -112,10 +102,36 @@ func expandRecurringEvent(event *ics.VEvent, rule *ics.RecurrenceRule, summary, 
 				End:      occEnd,
 				Location: location,
 			})
-			if len(results) >= maxEvents {
-				return results
-			}
 		}
+	}
+
+	// RDATE adds explicit occurrence starts alongside the RRULE expansion.
+	for _, rdate := range rdates {
+		candidate := rdate
+		if timing.allDay {
+			d := dateOf(candidate)
+			candidate = time.Date(d.year, d.month, d.day, start.Hour(), start.Minute(), start.Second(), start.Nanosecond(), loc)
+		}
+		if candidate.After(until) || (hasUntil && candidate.After(untilLimit)) || isExcludedDate(candidate, exdates) {
+			continue
+		}
+		if containsTime(results, candidate) {
+			continue
+		}
+		occEnd := timing.occurrenceEnd(candidate)
+		if occEnd.Before(now) {
+			continue
+		}
+		results = append(results, CalendarEvent{
+			Summary:  summary,
+			Start:    candidate,
+			End:      occEnd,
+			Location: location,
+		})
+	}
+	sort.SliceStable(results, func(i, j int) bool { return results[i].Start.Before(results[j].Start) })
+	if len(results) > maxEvents {
+		results = results[:maxEvents]
 	}
 	return results
 }
@@ -213,7 +229,7 @@ func recurrencePeriodDates(rule *ics.RecurrenceRule, startDate, anchorWeek civil
 		if !matchesMonth(d, rule.ByMonth) || !matchesMonthDay(d, rule.ByMonthDay) || !matchesByDay(d, rule.ByDay) {
 			return nil, true
 		}
-		return []civilDate{d}, true
+		return applyBySetPos([]civilDate{d}, rule.BySetPos), true
 	case ics.FrequencyWeekly:
 		var ws civilDate
 		if period > 0 {
@@ -250,7 +266,7 @@ func recurrencePeriodDates(rule *ics.RecurrenceRule, startDate, anchorWeek civil
 			dates = append(dates, d)
 		}
 		sortCivilDates(dates)
-		return dates, true
+		return applyBySetPos(dates, rule.BySetPos), true
 	case ics.FrequencyMonthly:
 		year, month, ok := addMonths(startDate.year, startDate.month, step, untilDate)
 		if !ok {
@@ -259,7 +275,7 @@ func recurrencePeriodDates(rule *ics.RecurrenceRule, startDate, anchorWeek civil
 		if len(rule.ByMonth) > 0 && !matchesMonth(civilDate{year: year, month: month, day: 1}, rule.ByMonth) {
 			return nil, true
 		}
-		return monthlyCandidateDates(year, month, startDate.day, rule), true
+		return applyBySetPos(monthlyCandidateDates(year, month, startDate.day, rule), rule.BySetPos), true
 	case ics.FrequencyYearly:
 		if step > maxInt()-startDate.year {
 			return nil, false
@@ -268,7 +284,7 @@ func recurrencePeriodDates(rule *ics.RecurrenceRule, startDate, anchorWeek civil
 		if period > 0 && year > untilDate.year {
 			return nil, false
 		}
-		return yearlyCandidateDates(year, startDate, rule), true
+		return applyBySetPos(yearlyCandidateDates(year, startDate, rule), rule.BySetPos), true
 	default:
 		return nil, false
 	}
@@ -587,6 +603,30 @@ func weekdayICS(day time.Weekday) ics.Weekday {
 	default:
 		return ics.WeekdaySaturday
 	}
+}
+
+func applyBySetPos(dates []civilDate, positions []int) []civilDate {
+	if len(positions) == 0 || len(dates) == 0 {
+		return dates
+	}
+	sortCivilDates(dates)
+	out := make([]civilDate, 0, len(positions))
+	seen := make(map[civilDate]bool, len(positions))
+	for _, position := range positions {
+		index := -1
+		if position > 0 {
+			index = position - 1
+		} else if position < 0 {
+			index = len(dates) + position
+		}
+		if index < 0 || index >= len(dates) || seen[dates[index]] {
+			continue
+		}
+		seen[dates[index]] = true
+		out = append(out, dates[index])
+	}
+	sortCivilDates(out)
+	return out
 }
 
 func sortCivilDates(dates []civilDate) {
