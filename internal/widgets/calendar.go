@@ -21,15 +21,17 @@ type CalendarData struct {
 }
 
 type CalendarEvent struct {
-	Summary  string    `json:"summary"`
-	Start    time.Time `json:"start"`
-	End      time.Time `json:"end,omitempty"`
-	Location string    `json:"location,omitempty"`
+	Summary string    `json:"summary"`
+	Start   time.Time `json:"start"`
+	End     time.Time `json:"end,omitempty"`
+	// AllDay marks date-only events. Start and End are then midnight in the
+	// server's timezone and only their calendar dates are meaningful.
+	AllDay   bool   `json:"allDay,omitempty"`
+	Location string `json:"location,omitempty"`
 }
 
 type eventTiming struct {
 	start        time.Time
-	end          time.Time
 	duration     time.Duration
 	allDay       bool
 	durationDays int
@@ -43,6 +45,22 @@ func (t eventTiming) occurrenceEnd(candidate time.Time) time.Time {
 	loc := candidate.Location()
 	return time.Date(endDate.year, endDate.month, endDate.day,
 		candidate.Hour(), candidate.Minute(), candidate.Second(), candidate.Nanosecond(), loc)
+}
+
+// occurrence builds the event starting at start. It reports false when that
+// occurrence is already over.
+func (t eventTiming) occurrence(summary, location string, start, now time.Time) (CalendarEvent, bool) {
+	end := t.occurrenceEnd(start)
+	if end.Before(now) {
+		return CalendarEvent{}, false
+	}
+	return CalendarEvent{
+		Summary:  summary,
+		Start:    start,
+		End:      end,
+		AllDay:   t.allDay,
+		Location: location,
+	}, true
 }
 
 type icalDuration struct {
@@ -230,7 +248,7 @@ func calendarEventOccurrencesExcluding(event *ics.VEvent, now, until time.Time, 
 	rule := firstRecurrenceRule(event)
 	if rule == nil {
 		if len(rdates) == 0 {
-			return singleCalendarEvent(summary, location, timing.start, timing.end, now)
+			return singleCalendarEvent(summary, location, timing, now)
 		}
 		starts := make([]time.Time, 0, 1+len(rdates))
 		starts = append(starts, timing.start)
@@ -257,16 +275,11 @@ func fixedCalendarEvents(summary, location string, starts []time.Time, timing ev
 		if isExcludedDate(candidate, exdates) || containsTime(results, candidate) {
 			continue
 		}
-		end := timing.occurrenceEnd(candidate)
-		if end.Before(now) {
+		occurrence, ok := timing.occurrence(summary, location, candidate, now)
+		if !ok {
 			continue
 		}
-		results = append(results, CalendarEvent{
-			Summary:  summary,
-			Start:    candidate,
-			End:      end,
-			Location: location,
-		})
+		results = append(results, occurrence)
 		if len(results) >= maxEvents {
 			break
 		}
@@ -313,7 +326,6 @@ func parseEventTiming(event *ics.VEvent) (eventTiming, bool) {
 	}
 	timing := eventTiming{
 		start:    start,
-		end:      end,
 		duration: end.Sub(start),
 		allDay:   allDay,
 	}
@@ -326,16 +338,12 @@ func parseEventTiming(event *ics.VEvent) (eventTiming, bool) {
 	return timing, true
 }
 
-func singleCalendarEvent(summary, location string, start, end, now time.Time) []CalendarEvent {
-	if end.Before(now) {
+func singleCalendarEvent(summary, location string, timing eventTiming, now time.Time) []CalendarEvent {
+	occurrence, ok := timing.occurrence(summary, location, timing.start, now)
+	if !ok {
 		return nil
 	}
-	return []CalendarEvent{{
-		Summary:  summary,
-		Start:    start,
-		End:      end,
-		Location: location,
-	}}
+	return []CalendarEvent{occurrence}
 }
 
 func firstRecurrenceRule(event *ics.VEvent) *ics.RecurrenceRule {

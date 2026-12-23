@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { esc, reorderItems, safeURL } from '../dist/app-helpers.js';
+import {
+  dashboardChanged, esc, formatEventTime, parsePrometheusQueries, reorderItems,
+  resolveThemeVariables, safeURL, themeOverrides,
+} from '../dist/app-helpers.js';
 
 test('esc escapes HTML metacharacters', () => {
   assert.equal(esc(`<img src="x" onerror='alert(1)'>&`), '&lt;img src=&quot;x&quot; onerror=&#39;alert(1)&#39;&gt;&amp;');
@@ -36,4 +39,76 @@ test('reorderItems moves tiles by original target index', () => {
   assert.deepEqual(reorderItems(items, 1, 999).map((item) => item.id), [2, 3, 1]);
   assert.deepEqual(reorderItems(items, 999, 2).map((item) => item.id), [1, 2, 3]);
   assert.deepEqual(items.map((item) => item.id), [1, 2, 3], 'input array must not be mutated');
+});
+
+test('formatEventTime never shifts all-day events between timezones', () => {
+  const previous = process.env.TZ;
+  try {
+    for (const zone of ['UTC', 'Europe/Warsaw', 'America/New_York', 'Pacific/Auckland']) {
+      process.env.TZ = zone;
+      const now = new Date(2026, 11, 23, 12);
+      for (const start of ['2026-12-24T00:00:00Z', '2026-12-24T00:00:00+01:00', '2026-12-24T00:00:00-05:00']) {
+        assert.equal(formatEventTime({ start, allDay: true }, now, 'en-GB'), 'Thu · all day', `${zone} ${start}`);
+      }
+    }
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
+
+test('formatEventTime adds the date when a weekday alone is ambiguous', () => {
+  const now = new Date(2026, 11, 23, 12);
+  const label = (month, day) => formatEventTime({ start: new Date(2026, month, day, 9).toISOString() }, now, 'en-GB');
+  assert.equal(label(11, 23), 'Wed 09:00');
+  assert.equal(label(11, 29), 'Tue 09:00');
+  assert.match(label(11, 30), /Wed.*30 Dec.*09:00/);
+  assert.match(label(11, 22), /Tue.*22 Dec.*09:00/, 'events that already started show their date');
+  assert.equal(formatEventTime({}), '');
+  assert.equal(formatEventTime({ start: 'nonsense' }), '');
+});
+
+test('parsePrometheusQueries keeps pipes inside quoted strings', () => {
+  assert.deepEqual(parsePrometheusQueries([
+    'Up|up{job=~"node|smart"}',
+    'Up unit | up{job=~"node|smart"} | count',
+    "Single|up{job=~'a|b'}|x",
+    'Escaped|up{job=~"a\\"|b"}|x',
+    'Plain|up',
+    'Trailing|up|',
+    '',
+    'no query',
+    '|up',
+  ].join('\n')), [
+    { label: 'Up', query: 'up{job=~"node|smart"}', unit: '' },
+    { label: 'Up unit', query: 'up{job=~"node|smart"}', unit: 'count' },
+    { label: 'Single', query: "up{job=~'a|b'}", unit: 'x' },
+    { label: 'Escaped', query: 'up{job=~"a\\"|b"}', unit: 'x' },
+    { label: 'Plain', query: 'up', unit: '' },
+    { label: 'Trailing', query: 'up', unit: '' },
+  ]);
+  assert.deepEqual(parsePrometheusQueries(undefined), []);
+});
+
+test('theme layers let a board preset win over global colours', () => {
+  const presets = {
+    blackflame: { bg: 'black', accent: 'orange' },
+    light: { bg: 'white', accent: 'red' },
+  };
+  const global = { preset: 'blackflame', variables: { bg: 'navy', tileSize: '200px' } };
+  assert.deepEqual(resolveThemeVariables(presets, global, {}), { bg: 'navy', accent: 'orange', tileSize: '200px' });
+  assert.deepEqual(
+    resolveThemeVariables(presets, global, { preset: 'light', variables: { accent: 'blue' } }),
+    { bg: 'white', accent: 'blue', tileSize: '200px' },
+  );
+  assert.deepEqual(resolveThemeVariables(presets, { preset: 'unknown' }, undefined), presets.blackflame);
+  assert.deepEqual(themeOverrides(presets.light, { bg: 'white', accent: 'blue', font: 'serif' }), { accent: 'blue', font: 'serif' });
+});
+
+test('dashboardChanged ignores status and discovery timestamps', () => {
+  const boot = { config: { boards: [{ slug: 'home' }] }, authenticated: true, status: {}, discovery: { lastSync: 1 } };
+  assert.equal(dashboardChanged(boot, { ...boot, status: { a: 1 }, discovery: { lastSync: 2 }, csrf: 'new' }), false);
+  assert.equal(dashboardChanged(boot, { ...boot, config: { boards: [] } }), true);
+  assert.equal(dashboardChanged(boot, { ...boot, authenticated: false }), true);
+  assert.equal(dashboardChanged(boot, { ...boot, configError: 'invalid' }), true);
 });

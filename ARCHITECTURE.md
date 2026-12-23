@@ -460,7 +460,7 @@ Pages:
 - `Referrer-Policy: no-referrer`
 - `Permissions-Policy` with unused features disabled.
 - CSP with `default-src 'self'`; custom CSS served as a separate stylesheet.
-- HSTS only when the external URL is HTTPS.
+- HSTS only when the external URL is HTTPS, and never for subdomains.
 - Frame embedding disabled by default.
 
 ### 13.4 SSRF and secrets

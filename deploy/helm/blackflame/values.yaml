@@ -2,7 +2,7 @@ nameOverride: ""
 fullnameOverride: ""
 
 image:
-  repository: ghcr.io/galq/blackflame
+  repository: ghcr.io/galq5/blackflame
   tag: ""
   pullPolicy: IfNotPresent
 

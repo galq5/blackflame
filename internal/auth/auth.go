@@ -29,7 +29,11 @@ var (
 
 const (
 	passwordSetting = "auth.password_hash"
-	sessionTTL      = 7 * 24 * time.Hour
+	// envCredentialSetting holds an Argon2id hash of the environment password.
+	// It only identifies the credential that sessions were created with; logins
+	// are always checked against the environment value itself.
+	envCredentialSetting = "auth.env_credential_hash"
+	sessionTTL           = 7 * 24 * time.Hour
 )
 
 type Session struct {
@@ -43,7 +47,11 @@ type Session struct {
 type Manager struct {
 	db          *sql.DB
 	envPassword string
-	limiter     *limiter
+	// envFingerprint identifies the environment password in session rows. It
+	// is derived from a salted Argon2id hash, never from the password itself,
+	// so a leaked database or backup does not allow fast offline guessing.
+	envFingerprint string
+	limiter        *limiter
 }
 
 func New(ctx context.Context, db *sql.DB, envPassword string) (*Manager, error) {
@@ -55,7 +63,46 @@ func New(ctx context.Context, db *sql.DB, envPassword string) (*Manager, error) 
 	if _, err := db.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= ?`, time.Now().UTC().Format(time.RFC3339)); err != nil {
 		return nil, fmt.Errorf("cleanup sessions: %w", err)
 	}
+	if err := manager.initEnvCredential(ctx); err != nil {
+		return nil, err
+	}
 	return manager, nil
+}
+
+// initEnvCredential loads or creates the hash that identifies the environment
+// password. Reusing the hash while the password is unchanged keeps sessions
+// valid across restarts; a different password gets a new hash, which
+// invalidates every session created with the previous one.
+func (m *Manager) initEnvCredential(ctx context.Context) error {
+	if m.envPassword == "" {
+		if _, err := m.db.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, envCredentialSetting); err != nil {
+			return fmt.Errorf("clear environment credential: %w", err)
+		}
+		return nil
+	}
+	var hash string
+	err := m.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, envCredentialSetting).Scan(&hash)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read environment credential: %w", err)
+	}
+	if hash != "" {
+		// A malformed hash is replaced below like a changed password.
+		if ok, err := VerifyPassword(m.envPassword, hash); err == nil && ok {
+			m.envFingerprint = credentialFingerprint("env", hash)
+			return nil
+		}
+	}
+	hash, err = HashPassword(m.envPassword)
+	if err != nil {
+		return err
+	}
+	if _, err := m.db.ExecContext(ctx, `
+		INSERT INTO settings(key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, envCredentialSetting, hash); err != nil {
+		return fmt.Errorf("store environment credential: %w", err)
+	}
+	m.envFingerprint = credentialFingerprint("env", hash)
+	return nil
 }
 
 func (m *Manager) PasswordConfigured(ctx context.Context) (bool, error) {
@@ -270,7 +317,7 @@ func (m *Manager) Logout(ctx context.Context, token string) error {
 func (m *Manager) verify(ctx context.Context, password string) (bool, string, error) {
 	if m.envPassword != "" {
 		ok := subtle.ConstantTimeCompare([]byte(password), []byte(m.envPassword)) == 1
-		return ok, credentialFingerprint("env", m.envPassword), nil
+		return ok, m.envFingerprint, nil
 	}
 	var hash string
 	err := m.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, passwordSetting).Scan(&hash)
@@ -289,7 +336,7 @@ func (m *Manager) verify(ctx context.Context, password string) (bool, string, er
 
 func (m *Manager) currentCredentialFingerprint(ctx context.Context) (string, error) {
 	if m.envPassword != "" {
-		return credentialFingerprint("env", m.envPassword), nil
+		return m.envFingerprint, nil
 	}
 	var hash string
 	err := m.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, passwordSetting).Scan(&hash)
@@ -302,11 +349,12 @@ func (m *Manager) currentCredentialFingerprint(ctx context.Context) (string, err
 	return credentialFingerprint("stored", hash), nil
 }
 
-// credentialFingerprint derives a one-way marker for the active credential.
-// The source prefix keeps environment and stored credentials distinct even if
+// credentialFingerprint derives a one-way marker for the active credential from
+// its Argon2id hash. Never pass a plaintext password: SHA-256 is far too fast
+// to protect one. The source prefix keeps environment and stored credentials distinct even if
 // their values happen to be identical.
-func credentialFingerprint(kind, value string) string {
-	sum := sha256.Sum256([]byte("blackflame-auth-" + kind + "\x00" + value))
+func credentialFingerprint(kind, passwordHash string) string {
+	sum := sha256.Sum256([]byte("blackflame-auth-" + kind + "\x00" + passwordHash))
 	return kind + ":" + hex.EncodeToString(sum[:])
 }
 

@@ -66,11 +66,13 @@ func New(db *sql.DB, hub *events.Hub, logger *slog.Logger, registry *metrics.Reg
 						return nil
 					},
 				}).DialContext,
-				MaxIdleConns:          64,
-				MaxIdleConnsPerHost:   8,
-				IdleConnTimeout:       60 * time.Second,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ResponseHeaderTimeout: 10 * time.Second,
+				MaxIdleConns:        64,
+				MaxIdleConnsPerHost: 8,
+				IdleConnTimeout:     60 * time.Second,
+				// status.timeoutSeconds limits each check through its request
+				// context. Dials outlive a canceled request, so this only
+				// stops a stuck handshake from lingering in the background.
+				TLSHandshakeTimeout: 2 * time.Minute,
 			},
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 5 {

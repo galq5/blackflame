@@ -163,6 +163,9 @@ type DiscoveredItem struct {
 	Icon       string `json:"icon,omitempty"`
 	Group      string `json:"group,omitempty"`
 	Hidden     bool   `json:"hidden,omitempty"`
+	// LegacyExternalID is the identifier an older release stored for this
+	// item. An existing row under that ID is adopted instead of duplicated.
+	LegacyExternalID string `json:"-"`
 }
 
 const (

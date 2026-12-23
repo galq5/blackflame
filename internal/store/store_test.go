@@ -697,3 +697,139 @@ func TestSQLiteFilesAreOwnerOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrationDropsWeakEnvironmentSessions(t *testing.T) {
+	db, cleanup := testDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `
+		INSERT INTO sessions(id, csrf, role, created_at, expires_at, credential_fp) VALUES
+			('weak', 'c', 'admin', '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', 'env:abc'),
+			('stored', 'c', 'admin', '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', 'stored:abc');
+		DELETE FROM goose_db_version WHERE version_id = 3`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	var ids string
+	if err := db.QueryRowContext(ctx, `SELECT group_concat(id) FROM sessions`).Scan(&ids); err != nil {
+		t.Fatal(err)
+	}
+	if ids != "stored" {
+		t.Fatalf("sessions after migration: %q, want only the stored-password session", ids)
+	}
+}
+
+func TestDiscoveryAdoptsLegacyExternalID(t *testing.T) {
+	ctx := context.Background()
+	legacy := config.DiscoveredItem{ExternalID: "4f1c0123456789ab:0", Name: "Grafana", URL: "https://grafana.example.com", Group: "Docker"}
+	current := legacy
+	current.ExternalID, current.LegacyExternalID = "grafana:0", legacy.ExternalID
+
+	upsert := func(t *testing.T, db *sql.DB, item config.DiscoveredItem) bool {
+		t.Helper()
+		changed, err := UpsertDiscovered(ctx, db, config.SourceDocker, []config.DiscoveredItem{item})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return changed
+	}
+	makePrivate := func(t *testing.T, db *sql.DB) {
+		t.Helper()
+		var id, boardID, sectionID int64
+		if err := db.QueryRowContext(ctx, `SELECT id, board_id, section_id FROM items WHERE external_id = ?`, legacy.ExternalID).Scan(&id, &boardID, &sectionID); err != nil {
+			t.Fatal(err)
+		}
+		if err := UpdateItem(ctx, db, id, ItemInput{
+			BoardID: boardID, SectionID: sectionID, Kind: "app", Name: "My Grafana",
+			URL: legacy.URL, Public: false, CheckEnabled: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := func(t *testing.T, db *sql.DB) string {
+		t.Helper()
+		var out string
+		if err := db.QueryRowContext(ctx, `
+			SELECT group_concat(external_id || '|' || name || '|' || is_public || '|' || is_override)
+			FROM items WHERE source = ?`, config.SourceDocker).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	t.Run("private override", func(t *testing.T) {
+		db, cleanup := testDB(t)
+		defer cleanup()
+		upsert(t, db, legacy)
+		makePrivate(t, db)
+		if !upsert(t, db, current) {
+			t.Fatal("adoption did not report a change")
+		}
+		if got := rows(t, db); got != "grafana:0|My Grafana|0|1" {
+			t.Fatalf("unexpected rows after upgrade: %s", got)
+		}
+		if upsert(t, db, current) {
+			t.Fatal("second sync reported a change")
+		}
+	})
+	t.Run("public duplicate already created", func(t *testing.T) {
+		db, cleanup := testDB(t)
+		defer cleanup()
+		upsert(t, db, legacy)
+		makePrivate(t, db)
+		withoutLegacy := current
+		withoutLegacy.LegacyExternalID = ""
+		upsert(t, db, withoutLegacy)
+		upsert(t, db, current)
+		if got := rows(t, db); got != "grafana:0|My Grafana|0|1" {
+			t.Fatalf("duplicate was not resolved: %s", got)
+		}
+	})
+	t.Run("unedited item", func(t *testing.T) {
+		db, cleanup := testDB(t)
+		defer cleanup()
+		upsert(t, db, legacy)
+		upsert(t, db, current)
+		if got := rows(t, db); got != "grafana:0|Grafana|1|0" {
+			t.Fatalf("unexpected rows after upgrade: %s", got)
+		}
+	})
+}
+
+func TestDiscoveryKeepsItemsBelowUnreadablePrefixes(t *testing.T) {
+	db, cleanup := testDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	item := func(id string) config.DiscoveredItem {
+		return config.DiscoveredItem{ExternalID: id, Name: id, URL: "https://example.com"}
+	}
+	if _, err := UpsertDiscovered(ctx, db, config.SourceKubernetes, []config.DiscoveredItem{
+		item("media/photos:0"), item("media/old:0"), item("httproute:media/films:0"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	remaining := func() string {
+		var out string
+		if err := db.QueryRowContext(ctx, `
+			SELECT group_concat(external_id) FROM (SELECT external_id FROM items WHERE source = ? ORDER BY external_id)`,
+			config.SourceKubernetes).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	ingress := []config.DiscoveredItem{item("media/photos:0")}
+	if _, err := UpsertDiscovered(ctx, db, config.SourceKubernetes, ingress, "httproute:"); err != nil {
+		t.Fatal(err)
+	}
+	if got := remaining(); got != "httproute:media/films:0,media/photos:0" {
+		t.Fatalf("partial sync left %s", got)
+	}
+	if _, err := UpsertDiscovered(ctx, db, config.SourceKubernetes, ingress); err != nil {
+		t.Fatal(err)
+	}
+	if got := remaining(); got != "media/photos:0" {
+		t.Fatalf("complete sync left %s", got)
+	}
+}

@@ -16,6 +16,9 @@ import (
 // still usable and should be persisted, while the error remains visible.
 type PartialError struct {
 	Err error
+	// KeepPrefixes lists external ID prefixes that could not be read. Known
+	// items below them must survive, because their absence proves nothing.
+	KeepPrefixes []string
 }
 
 func (e *PartialError) Error() string { return e.Err.Error() }
@@ -23,8 +26,9 @@ func (e *PartialError) Unwrap() error { return e.Err }
 
 type Sink interface {
 	// UpsertDiscovered persists discovered items and reports whether any rows
-	// were inserted, actually updated, or deleted.
-	UpsertDiscovered(ctx context.Context, source string, items []config.DiscoveredItem) (bool, error)
+	// were inserted, actually updated, or deleted. Items whose external ID
+	// starts with one of keepPrefixes are not removed when they are missing.
+	UpsertDiscovered(ctx context.Context, source string, items []config.DiscoveredItem, keepPrefixes ...string) (bool, error)
 }
 
 type SourceStatus struct {
@@ -214,14 +218,16 @@ func (m *Manager) finish(ctx context.Context, source string, items []config.Disc
 	status := SourceStatus{Count: len(items)}
 	hardErr := runErr
 	var partial *PartialError
+	var keepPrefixes []string
 	if hardErr != nil && errors.As(hardErr, &partial) {
 		hardErr = nil
+		keepPrefixes = partial.KeepPrefixes
 	}
 	if hardErr != nil {
 		status.Error = hardErr.Error()
 		m.metrics.IncDiscoveryError()
 		m.logger.Warn("discovery failed", "source", source, "error", hardErr)
-	} else if changed, upsertErr := m.sink.UpsertDiscovered(ctx, source, items); upsertErr != nil {
+	} else if changed, upsertErr := m.sink.UpsertDiscovered(ctx, source, items, keepPrefixes...); upsertErr != nil {
 		status.Error = upsertErr.Error()
 		hardErr = upsertErr
 		m.metrics.IncDiscoveryError()

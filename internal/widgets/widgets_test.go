@@ -182,31 +182,103 @@ func TestPiHoleV6ReleasesSessions(t *testing.T) {
 	}
 }
 
-func TestPiHoleV6LogsOutOnSummaryErrorAndFallsBackToV5(t *testing.T) {
-	t.Setenv("BLACKFLAME_TEST_PIHOLE_SECRET", testPiHoleSecret)
-	fake := newFakePiHole(testPiHoleSecret)
-	fake.summaryStatus = http.StatusInternalServerError
-	server := httptest.NewServer(fake)
-	defer server.Close()
+func TestPiHoleV6NeverSendsPasswordInURL(t *testing.T) {
+	tests := []struct {
+		name          string
+		password      string
+		summaryStatus int
+		wantError     string
+		wantLogins    int
+	}{
+		{"summary error", testPiHoleSecret, http.StatusInternalServerError, "returned 500", 1},
+		{"wrong password", "wrong-password", http.StatusOK, "v6 login returned 401", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("BLACKFLAME_TEST_PIHOLE_SECRET", tt.password)
+			fake := newFakePiHole(testPiHoleSecret)
+			fake.summaryStatus = tt.summaryStatus
+			var leaked atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.Contains(r.URL.String(), tt.password) {
+					leaked.Store(true)
+				}
+				fake.ServeHTTP(w, r)
+			}))
+			defer server.Close()
 
-	data, err := fetchPiHole(context.Background(), &config.PiHoleWidget{
+			_, err := fetchPiHole(context.Background(), &config.PiHoleWidget{
+				URL:    server.URL,
+				Secret: config.SecretRef{Env: "BLACKFLAME_TEST_PIHOLE_SECRET"},
+			})
+			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("error %v does not explain the v6 failure %q", err, tt.wantError)
+			}
+			if leaked.Load() {
+				t.Fatal("v6 password was sent in a URL")
+			}
+			active, logins, logouts, v5Requests, _ := fake.snapshot()
+			if active != 0 || logins != tt.wantLogins || logouts != tt.wantLogins || v5Requests != 0 {
+				t.Fatalf("active=%d logins=%d logouts=%d v5Requests=%d", active, logins, logouts, v5Requests)
+			}
+		})
+	}
+}
+
+func TestPiHoleTruncatedLoginDoesNotSendPasswordInURL(t *testing.T) {
+	t.Setenv("BLACKFLAME_TEST_PIHOLE_SECRET", testPiHoleSecret)
+	var leaked atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.String(), testPiHoleSecret) {
+			leaked.Store(true)
+		}
+		if r.URL.Path != "/api/auth" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Length", "100")
+		_, _ = io.WriteString(w, `{"session":{"sid":`)
+	}))
+	defer server.Close()
+	if _, err := fetchPiHole(context.Background(), &config.PiHoleWidget{
 		URL:    server.URL,
 		Secret: config.SecretRef{Env: "BLACKFLAME_TEST_PIHOLE_SECRET"},
-	})
-	if err != nil {
-		t.Fatal(err)
+	}); err == nil {
+		t.Fatal("expected a truncated login to fail")
 	}
-	pi := data.(PiHoleData)
-	if pi.Queries != 100 || pi.Blocked != 20 || pi.PercentBlocked != 20 || pi.DomainsBlocked != 1000 || pi.Status != "enabled" {
-		t.Fatalf("unexpected v5 fallback data: %+v", pi)
+	if leaked.Load() {
+		t.Fatal("password was sent in a URL after a truncated login response")
 	}
+}
 
-	active, logins, logouts, v5Requests, _ := fake.snapshot()
-	if active != 0 || logins != 1 || logouts != 1 {
-		t.Fatalf("session leaked after summary error: active=%d logins=%d logouts=%d", active, logins, logouts)
-	}
-	if v5Requests != 1 {
-		t.Fatalf("expected one v5 fallback request, got %d", v5Requests)
+func TestPiHoleV5WithToken(t *testing.T) {
+	t.Setenv("BLACKFLAME_TEST_PIHOLE_SECRET", testPiHoleSecret)
+	// A v5 web server answers unknown paths with a 404 page or, depending on
+	// the host name, with a redirect to its HTML admin page.
+	for _, redirect := range []bool{false, true} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/admin/":
+				_, _ = io.WriteString(w, "<!doctype html><title>Pi-hole</title>")
+			case r.URL.Path == "/admin/api.php" && r.URL.Query().Get("auth") == testPiHoleSecret:
+				_, _ = io.WriteString(w, `{"dns_queries_today":100,"status":"enabled"}`)
+			case redirect:
+				http.Redirect(w, r, "/admin/", http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		data, err := fetchPiHole(context.Background(), &config.PiHoleWidget{
+			URL:    server.URL,
+			Secret: config.SecretRef{Env: "BLACKFLAME_TEST_PIHOLE_SECRET"},
+		})
+		server.Close()
+		if err != nil {
+			t.Fatalf("redirect=%v: %v", redirect, err)
+		}
+		if pi := data.(PiHoleData); pi.Queries != 100 || pi.Status != "enabled" {
+			t.Fatalf("redirect=%v: unexpected data %+v", redirect, pi)
+		}
 	}
 }
 

@@ -1,6 +1,7 @@
 package widgets
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -11,6 +12,8 @@ import (
 const (
 	// Hard limits keep malformed or unbounded RRULEs from monopolizing a widget refresh.
 	maxRecurrenceSteps = 200000
+	// Longer sub-daily intervals can never repeat inside the widget's window.
+	maxRecurrenceSpan = 10 * 366 * 24 * time.Hour
 )
 
 type civilDate struct {
@@ -34,8 +37,9 @@ func (d civilDate) equal(other civilDate) bool {
 }
 
 func expandRecurringEvent(event *ics.VEvent, rule *ics.RecurrenceRule, summary, location string, timing eventTiming, exdates, rdates []time.Time, now, until time.Time, maxEvents int) []CalendarEvent {
-	if !supportedFrequency(rule.Freq) {
-		return singleCalendarEvent(summary, location, timing.start, timing.end, now)
+	subDaily := subDailyUnit(rule.Freq)
+	if subDaily == 0 && !supportedFrequency(rule.Freq) {
+		return singleCalendarEvent(summary, location, timing, now)
 	}
 	start := timing.start
 	startDate := dateOf(start)
@@ -61,6 +65,14 @@ func expandRecurringEvent(event *ics.VEvent, rule *ics.RecurrenceRule, summary, 
 	results := make([]CalendarEvent, 0, maxEvents)
 	generated := 0
 	stepsLeft := maxRecurrenceSteps
+	if subDaily > 0 {
+		for _, candidate := range subDailyStarts(rule, timing, subDaily, interval, exdates, now, until, untilLimit, hasUntil, maxEvents) {
+			if occurrence, ok := timing.occurrence(summary, location, candidate, now); ok {
+				results = append(results, occurrence)
+			}
+		}
+		stepsLeft = 0
+	}
 generate:
 	for period := 0; stepsLeft > 0; period++ {
 		stepsLeft--
@@ -92,16 +104,11 @@ generate:
 			if isExcludedDate(candidate, exdates) {
 				continue
 			}
-			occEnd := timing.occurrenceEnd(candidate)
-			if occEnd.Before(now) {
+			occurrence, ok := timing.occurrence(summary, location, candidate, now)
+			if !ok {
 				continue
 			}
-			results = append(results, CalendarEvent{
-				Summary:  summary,
-				Start:    candidate,
-				End:      occEnd,
-				Location: location,
-			})
+			results = append(results, occurrence)
 		}
 	}
 
@@ -118,22 +125,74 @@ generate:
 		if containsTime(results, candidate) {
 			continue
 		}
-		occEnd := timing.occurrenceEnd(candidate)
-		if occEnd.Before(now) {
+		occurrence, ok := timing.occurrence(summary, location, candidate, now)
+		if !ok {
 			continue
 		}
-		results = append(results, CalendarEvent{
-			Summary:  summary,
-			Start:    candidate,
-			End:      occEnd,
-			Location: location,
-		})
+		results = append(results, occurrence)
 	}
 	sort.SliceStable(results, func(i, j int) bool { return results[i].Start.Before(results[j].Start) })
 	if len(results) > maxEvents {
 		results = results[:maxEvents]
 	}
 	return results
+}
+
+// subDailyUnit returns the step length for frequencies that repeat within a
+// day, or zero for every other frequency.
+func subDailyUnit(freq ics.Frequency) time.Duration {
+	switch freq {
+	case ics.FrequencyHourly:
+		return time.Hour
+	case ics.FrequencyMinutely:
+		return time.Minute
+	default:
+		return 0
+	}
+}
+
+// subDailyStarts returns up to maxEvents occurrence starts of an HOURLY or
+// MINUTELY rule that are not over yet. The BY* fields only filter here.
+func subDailyStarts(rule *ics.RecurrenceRule, timing eventTiming, unit time.Duration, interval int, exdates []time.Time, now, until, untilLimit time.Time, hasUntil bool, maxEvents int) []time.Time {
+	if timing.allDay || int64(interval) > int64(maxRecurrenceSpan/unit) {
+		return []time.Time{timing.start}
+	}
+	step := time.Duration(interval) * unit
+	matches := func(candidate time.Time) bool {
+		d := dateOf(candidate)
+		return matchesMonth(d, rule.ByMonth) && matchesMonthDay(d, rule.ByMonthDay) && matchesByDay(d, rule.ByDay) &&
+			matchesValue(candidate.Hour(), rule.ByHour) && matchesValue(candidate.Minute(), rule.ByMinute)
+	}
+
+	// Jump straight to the first occurrence that can still be running, unless
+	// COUNT makes the filtered occurrences before it significant.
+	filtered := len(rule.ByMonth)+len(rule.ByMonthDay)+len(rule.ByDay)+len(rule.ByHour)+len(rule.ByMinute) > 0
+	var first int64
+	if elapsed := now.Sub(timing.start) - timing.duration; elapsed > 0 && (rule.Count == 0 || !filtered) {
+		first = int64(elapsed / step)
+	}
+	generated := first
+	var starts []time.Time
+	for steps := int64(0); steps < maxRecurrenceSteps && len(starts) < maxEvents; steps++ {
+		candidate := timing.start.Add(time.Duration(first+steps) * step)
+		if candidate.After(until) || (hasUntil && candidate.After(untilLimit)) {
+			break
+		}
+		if !matches(candidate) {
+			continue
+		}
+		if rule.Count > 0 {
+			if generated >= int64(rule.Count) {
+				break
+			}
+			generated++
+		}
+		if isExcludedDate(candidate, exdates) || timing.occurrenceEnd(candidate).Before(now) {
+			continue
+		}
+		starts = append(starts, candidate)
+	}
+	return starts
 }
 
 func supportedFrequency(freq ics.Frequency) bool {
@@ -370,6 +429,14 @@ func yearlyCandidateDates(year int, startDate civilDate, rule *ics.RecurrenceRul
 	if len(rule.ByDay) > 0 && len(rule.ByMonthDay) == 0 {
 		return yearByDayDates(year, rule.ByDay)
 	}
+	if len(rule.ByMonthDay) > 0 {
+		// Without BYMONTH, BYMONTHDAY selects that day in every month.
+		var dates []civilDate
+		for month := time.January; month <= time.December; month++ {
+			dates = append(dates, monthlyCandidateDates(year, month, startDate.day, rule)...)
+		}
+		return dates
+	}
 	return monthlyCandidateDates(year, startDate.month, startDate.day, rule)
 }
 
@@ -468,6 +535,10 @@ func matchesMonth(d civilDate, months []int) bool {
 		}
 	}
 	return false
+}
+
+func matchesValue(value int, allowed []int) bool {
+	return len(allowed) == 0 || slices.Contains(allowed, value)
 }
 
 func matchesMonthDay(d civilDate, monthDays []int) bool {

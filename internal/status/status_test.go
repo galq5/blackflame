@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/galq/blackflame/internal/config"
 	"github.com/galq/blackflame/internal/events"
@@ -159,5 +160,25 @@ func TestResultsForHonorsGlobalStatusToggle(t *testing.T) {
 	cfg.Status.Enabled = false
 	if results := manager.ResultsFor(cfg); len(results) != 0 {
 		t.Fatalf("status results were returned while checks were disabled: %+v", results)
+	}
+}
+
+func TestConfiguredTimeoutIsNotCapped(t *testing.T) {
+	db, err := store.OpenSQLite(filepath.Join(t.TempDir(), "status.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	manager := New(db, events.NewHub(), logger, metrics.New(), func() *config.Config { return nil })
+	transport := manager.client.Transport.(*http.Transport)
+	if manager.client.Timeout != 0 || transport.ResponseHeaderTimeout != 0 {
+		t.Fatalf("fixed timeouts override status.timeoutSeconds: client=%s headers=%s", manager.client.Timeout, transport.ResponseHeaderTimeout)
+	}
+	if transport.TLSHandshakeTimeout < time.Minute {
+		t.Fatalf("TLS handshake timeout %s cuts slow checks short", transport.TLSHandshakeTimeout)
 	}
 }

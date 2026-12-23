@@ -102,6 +102,12 @@ func dockerItems(container dockerContainer) []config.DiscoveredItem {
 	if identity == "" {
 		identity = container.ID
 	}
+	legacyID := func(index int) string {
+		if identity == container.ID || container.ID == "" {
+			return ""
+		}
+		return container.ID + ":" + strconv.Itoa(index)
+	}
 
 	var items []config.DiscoveredItem
 	for index, rawURL := range urls {
@@ -126,6 +132,8 @@ func dockerItems(container dockerContainer) []config.DiscoveredItem {
 			Icon:       icon,
 			Group:      group,
 			Hidden:     hidden,
+
+			LegacyExternalID: legacyID(index),
 		})
 	}
 	return items

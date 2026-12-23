@@ -369,9 +369,20 @@ func readPassword() (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("read BLACKFLAME_PASSWORD_FILE: %w", err)
 		}
-		return strings.TrimSpace(string(raw)), nil
+		password := strings.TrimSpace(string(raw))
+		if password == "" {
+			// Starting without a password would let the first visitor claim
+			// the setup screen of an instance meant to be protected.
+			return "", fmt.Errorf("BLACKFLAME_PASSWORD_FILE %s contains no password", path)
+		}
+		return password, nil
 	}
-	return strings.TrimSpace(os.Getenv("BLACKFLAME_PASSWORD")), nil
+	raw := os.Getenv("BLACKFLAME_PASSWORD")
+	password := strings.TrimSpace(raw)
+	if raw != "" && password == "" {
+		return "", fmt.Errorf("BLACKFLAME_PASSWORD contains only whitespace")
+	}
+	return password, nil
 }
 
 func runValidate(args []string, stdout, stderr io.Writer) int {
@@ -616,6 +627,6 @@ type discoverySink struct {
 	db *sql.DB
 }
 
-func (s discoverySink) UpsertDiscovered(ctx context.Context, source string, items []config.DiscoveredItem) (bool, error) {
-	return store.UpsertDiscovered(ctx, s.db, source, items)
+func (s discoverySink) UpsertDiscovered(ctx context.Context, source string, items []config.DiscoveredItem, keepPrefixes ...string) (bool, error) {
+	return store.UpsertDiscovered(ctx, s.db, source, items, keepPrefixes...)
 }

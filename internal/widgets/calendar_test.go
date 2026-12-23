@@ -1,6 +1,7 @@
 package widgets
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -333,5 +334,90 @@ func TestCalendarRecurrenceMonthlyAndYearly(t *testing.T) {
 		if !events[i].Start.Equal(want[i].start) {
 			t.Fatalf("event %d start = %v, want %v", i, events[i].Start, want[i].start)
 		}
+	}
+}
+
+// eventStarts lists occurrence starts of a single event built from lines.
+func eventStarts(t *testing.T, now time.Time, days, maxEvents int, lines ...string) []string {
+	t.Helper()
+	all := append([]string{"BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", "UID:test", "SUMMARY:Test"}, lines...)
+	all = append(all, "END:VEVENT", "END:VCALENDAR", "")
+	starts := []string{}
+	for _, event := range calendarData(parseTestCalendar(t, all...), now, days, maxEvents).Events {
+		starts = append(starts, event.Start.Format("01-02T15:04"))
+	}
+	return starts
+}
+
+func TestCalendarAllDayEventWithoutEndLastsTheWholeDay(t *testing.T) {
+	calendar := parseTestCalendar(t,
+		"BEGIN:VCALENDAR",
+		"VERSION:2.0",
+		"BEGIN:VEVENT",
+		"UID:allday",
+		"DTSTART;VALUE=DATE:20261224",
+		"SUMMARY:All day",
+		"END:VEVENT",
+		"BEGIN:VEVENT",
+		"UID:timed",
+		"DTSTART:20261224T230000Z",
+		"DTEND:20261224T233000Z",
+		"SUMMARY:Timed",
+		"END:VEVENT",
+		"END:VCALENDAR",
+		"",
+	)
+	noon := time.Date(2026, 12, 24, 12, 0, 0, 0, time.Local)
+	events := calendarData(calendar, noon, 7, 5).Events
+	if len(events) != 2 || events[0].Summary != "All day" {
+		t.Fatalf("all-day event is missing on its own day: %+v", events)
+	}
+	if !events[0].AllDay || events[1].AllDay {
+		t.Fatalf("all-day flags are wrong: %+v", events)
+	}
+	if want := time.Date(2026, 12, 25, 0, 0, 0, 0, time.Local); !events[0].End.Equal(want) {
+		t.Fatalf("all-day event ends at %s, want %s", events[0].End, want)
+	}
+	for _, event := range calendarData(calendar, noon.AddDate(0, 0, 2), 7, 5).Events {
+		t.Fatalf("finished event is still listed: %+v", event)
+	}
+}
+
+func TestCalendarSubDailyRecurrence(t *testing.T) {
+	now := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name  string
+		lines []string
+		want  []string
+	}{
+		{"interval", []string{"DTSTART:20261224T100000Z", "DURATION:PT10M", "RRULE:FREQ=HOURLY;INTERVAL=6"},
+			[]string{"12-24T10:00", "12-24T16:00", "12-24T22:00", "12-25T04:00"}},
+		{"started years ago and still running", []string{"DTSTART:20160101T003000Z", "DURATION:PT45M", "RRULE:FREQ=HOURLY"},
+			[]string{"12-24T08:30", "12-24T09:30", "12-24T10:30", "12-24T11:30"}},
+		{"count is used up", []string{"DTSTART:20261224T060000Z", "DURATION:PT10M", "RRULE:FREQ=HOURLY;COUNT=5"},
+			[]string{"12-24T09:00", "12-24T10:00"}},
+		{"filtered count", []string{"DTSTART:20261223T100000Z", "DURATION:PT10M", "RRULE:FREQ=HOURLY;BYHOUR=10,12;COUNT=3"},
+			[]string{"12-24T10:00"}},
+		{"until and exdate", []string{"DTSTART:20261224T100000Z", "DURATION:PT10M", "RRULE:FREQ=HOURLY;UNTIL=20261224T130000Z", "EXDATE:20261224T110000Z"},
+			[]string{"12-24T10:00", "12-24T12:00", "12-24T13:00"}},
+		{"minutely", []string{"DTSTART:20200101T000000Z", "DURATION:PT1M", "RRULE:FREQ=MINUTELY;INTERVAL=30"},
+			[]string{"12-24T09:00", "12-24T09:30", "12-24T10:00", "12-24T10:30"}},
+		{"absurd interval", []string{"DTSTART:20261224T100000Z", "DURATION:PT10M", "RRULE:FREQ=HOURLY;INTERVAL=9223372036854775"},
+			[]string{"12-24T10:00"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := eventStarts(t, now, 2, 4, tt.lines...); !slices.Equal(got, tt.want) {
+				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCalendarYearlyMonthDayWithoutMonth(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	got := eventStarts(t, now, 75, 5, "DTSTART:20261115T100000Z", "DURATION:PT1H", "RRULE:FREQ=YEARLY;BYMONTHDAY=28")
+	if want := []string{"12-28T10:00", "01-28T10:00"}; !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }

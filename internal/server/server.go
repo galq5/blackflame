@@ -372,7 +372,9 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
 		if isSecureRequest(r) {
-			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+			// Never add includeSubDomains: a dashboard on a parent domain would
+			// force HTTPS on every other service below it for a year.
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 		}
 		next.ServeHTTP(w, r)
 	})

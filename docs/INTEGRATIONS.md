@@ -25,7 +25,9 @@ widgets:
 ```
 
 The widget tries the Pi-hole v6 API first, then falls back to the v5
-`admin/api.php` endpoint. `secret` is the v6 password or v5 API token.
+`admin/api.php` endpoint. `secret` is the v6 password or v5 API token. The v5
+API takes the token in the URL, so with a `secret` the fallback is only used when
+the server does not answer like Pi-hole v6.
 
 ## Proxmox
 
@@ -79,7 +81,9 @@ widgets:
         unit: "°C"
 ```
 
-One line per query in the UI: `label|PromQL query|unit`.
+One line per query in the UI: `label|PromQL query|unit`. The unit is optional, and
+a `|` inside a quoted PromQL string such as `{job=~"node|smart"}` is part of the
+query.
 
 ## Calendar
 
@@ -92,9 +96,14 @@ widgets:
     maxEvents: 5
 ```
 
-VEVENT entries are supported, including recurring events (RRULE with common
-frequency, interval, count, until, BYDAY, BYMONTHDAY, BYMONTH, BYSETPOS, and
+VEVENT entries are supported, including recurring events (RRULE with minutely to
+yearly frequency, interval, count, until, BYDAY, BYMONTHDAY, BYMONTH, BYSETPOS, and
 WKST fields), RDATE additions, EXDATE exclusions, DURATION values, and
 RECURRENCE-ID moved or cancelled occurrences. Occurrences are expanded into
 the configured time window. Windows timezone identifiers from Outlook/Microsoft
 365 feeds are mapped to IANA zones alongside standard TZID values.
+
+Timed events are shown in the browser's timezone. All-day events keep their
+calendar date, and the server's timezone decides when such a day starts and ends.
+Containers run in UTC unless you set the `TZ` environment variable, for example
+`TZ=Europe/Warsaw`.

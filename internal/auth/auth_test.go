@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -353,5 +354,46 @@ func TestLegacySessionWithoutCredentialFingerprintIsRejected(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("legacy session was not pruned")
+	}
+}
+
+func TestEnvironmentPasswordIsNotStoredAsFastHash(t *testing.T) {
+	db, cleanup := testDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	const password = "env-password"
+	manager, err := New(ctx, db, password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Login(ctx, password, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	var fingerprint, hash string
+	if err := db.QueryRowContext(ctx, `SELECT credential_fp FROM sessions`).Scan(&fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if fingerprint == "" || fingerprint == credentialFingerprint("env", password) {
+		t.Fatalf("session stores a fast hash of the environment password: %q", fingerprint)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, envCredentialSetting).Scan(&hash); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(hash, "$argon2id$") {
+		t.Fatalf("environment credential is not an Argon2id hash: %q", hash)
+	}
+
+	// Without an environment password its hash has no purpose anymore, and it
+	// must never count as a configured password.
+	unset, err := New(ctx, db, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configured, err := unset.PasswordConfigured(ctx); err != nil || configured {
+		t.Fatalf("removed environment password still counts as configured: %v %v", configured, err)
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM settings WHERE key = ?`, envCredentialSetting).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("environment credential hash was kept: count=%d err=%v", count, err)
 	}
 }

@@ -290,7 +290,9 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request, get func(con
 		return
 	}
 	w.Header().Set("Content-Type", content.ContentType)
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	// Visibility depends on the viewer, so shared caches must not store icons:
+	// they could serve an icon of a private item to anonymous visitors.
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	w.Header().Set("ETag", content.ETag)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")

@@ -13,8 +13,10 @@ import (
 
 // UpsertDiscovered writes normalized discovery results into the runtime items
 // table. Items edited by a user are marked as overrides and are not overwritten.
-// It reports whether any rows were inserted, actually updated, or deleted.
-func UpsertDiscovered(ctx context.Context, db *sql.DB, source string, items []config.DiscoveredItem) (bool, error) {
+// Missing items are removed unless their external ID starts with one of
+// keepPrefixes. It reports whether any rows were inserted, actually updated, or
+// deleted.
+func UpsertDiscovered(ctx context.Context, db *sql.DB, source string, items []config.DiscoveredItem, keepPrefixes ...string) (bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, fmt.Errorf("begin discovery upsert: %w", err)
@@ -41,6 +43,14 @@ func UpsertDiscovered(ctx context.Context, db *sql.DB, source string, items []co
 		sectionID, err := ensureSection(ctx, tx, boardID, group)
 		if err != nil {
 			return false, err
+		}
+
+		adopted, err := adoptLegacyItem(ctx, tx, source, item)
+		if err != nil {
+			return false, err
+		}
+		if adopted {
+			changed = true
 		}
 
 		var (
@@ -116,7 +126,7 @@ func UpsertDiscovered(ctx context.Context, db *sql.DB, source string, items []co
 		seen = append(seen, item.ExternalID)
 	}
 
-	staleChanged, err := deleteStaleDiscovered(ctx, tx, source, seen)
+	staleChanged, err := deleteStaleDiscovered(ctx, tx, source, seen, keepPrefixes)
 	if err != nil {
 		return false, err
 	}
@@ -127,6 +137,49 @@ func UpsertDiscovered(ctx context.Context, db *sql.DB, source string, items []co
 		return false, fmt.Errorf("commit discovery upsert: %w", err)
 	}
 	return changed, nil
+}
+
+// adoptLegacyItem moves a row stored under an item's previous external ID to
+// its current one, so a changed ID scheme keeps the user's edits and visibility.
+// When both rows exist, the user's edited row wins over an unedited duplicate.
+func adoptLegacyItem(ctx context.Context, tx *sql.Tx, source string, item config.DiscoveredItem) (bool, error) {
+	if item.LegacyExternalID == "" || item.LegacyExternalID == item.ExternalID {
+		return false, nil
+	}
+	lookup := func(externalID string) (id int64, overridden bool, err error) {
+		err = tx.QueryRowContext(ctx, `
+			SELECT id, is_override FROM items
+			WHERE source = ? AND external_id = ?`, source, externalID).Scan(&id, &overridden)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, false, nil
+		}
+		if err != nil {
+			return 0, false, fmt.Errorf("lookup discovered item %s: %w", externalID, err)
+		}
+		return id, overridden, nil
+	}
+	legacyID, legacyOverridden, err := lookup(item.LegacyExternalID)
+	if err != nil || legacyID == 0 {
+		return false, err
+	}
+	currentID, currentOverridden, err := lookup(item.ExternalID)
+	if err != nil {
+		return false, err
+	}
+	if currentID != 0 {
+		if !legacyOverridden || currentOverridden {
+			// Nothing to rescue, or the user edited both; an unedited legacy
+			// row is removed by the regular stale cleanup.
+			return false, nil
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM items WHERE id = ?`, currentID); err != nil {
+			return false, fmt.Errorf("replace duplicate discovered item %s: %w", item.ExternalID, err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE items SET external_id = ? WHERE id = ?`, item.ExternalID, legacyID); err != nil {
+		return false, fmt.Errorf("adopt discovered item %s: %w", item.ExternalID, err)
+	}
+	return true, nil
 }
 
 func ensureHomeBoard(ctx context.Context, tx *sql.Tx) (int64, error) {
@@ -164,24 +217,23 @@ func ensureSection(ctx context.Context, tx *sql.Tx, boardID int64, name string) 
 	return result.LastInsertId()
 }
 
-func deleteStaleDiscovered(ctx context.Context, tx *sql.Tx, source string, seen []string) (bool, error) {
-	var (
-		result sql.Result
-		err    error
-	)
-	if len(seen) == 0 {
-		result, err = tx.ExecContext(ctx, `DELETE FROM items WHERE source = ? AND is_override = 0`, source)
-	} else {
+func deleteStaleDiscovered(ctx context.Context, tx *sql.Tx, source string, seen, keepPrefixes []string) (bool, error) {
+	query := `DELETE FROM items WHERE source = ? AND is_override = 0`
+	args := make([]any, 0, len(seen)+2*len(keepPrefixes)+1)
+	args = append(args, source)
+	if len(seen) > 0 {
 		placeholders := make([]string, len(seen))
-		args := make([]any, 0, len(seen)+1)
-		args = append(args, source)
 		for i, id := range seen {
 			placeholders[i] = "?"
 			args = append(args, id)
 		}
-		query := fmt.Sprintf(`DELETE FROM items WHERE source = ? AND is_override = 0 AND external_id NOT IN (%s)`, strings.Join(placeholders, ","))
-		result, err = tx.ExecContext(ctx, query, args...)
+		query += fmt.Sprintf(` AND external_id NOT IN (%s)`, strings.Join(placeholders, ","))
 	}
+	for _, prefix := range keepPrefixes {
+		query += ` AND substr(external_id, 1, length(?)) <> ?`
+		args = append(args, prefix, prefix)
+	}
+	result, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return false, err
 	}

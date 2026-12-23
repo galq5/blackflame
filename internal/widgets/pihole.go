@@ -38,6 +38,22 @@ func logoutPiHole(ctx context.Context, client *http.Client, base, sid string) {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
 }
 
+// isPiHoleV6Response reports whether the answer to a v6 login request came, or
+// may have come, from a v6 server. A v5 web server knows nothing about /api/auth
+// and answers with an HTML page. Server errors are inconclusive, so they count
+// as v6 to keep the password out of the v5 URL.
+func isPiHoleV6Response(statusCode int, body []byte) bool {
+	switch {
+	case statusCode == http.StatusBadRequest,
+		statusCode == http.StatusUnauthorized,
+		statusCode == http.StatusTooManyRequests,
+		statusCode >= http.StatusInternalServerError:
+		return true
+	}
+	var object map[string]json.RawMessage
+	return json.Unmarshal(body, &object) == nil
+}
+
 type PiHoleData struct {
 	Queries        int64   `json:"queries"`
 	Blocked        int64   `json:"blocked"`
@@ -58,6 +74,10 @@ func fetchPiHole(ctx context.Context, cfg *config.PiHoleWidget) (any, error) {
 	// may be readable without authentication.
 	sid := ""
 	var authErr error
+	// The v5 API takes its token in the URL, where proxies and access logs
+	// record it. Only send the secret there when the login attempt showed that
+	// this is not a v6 server, so a v6 password never ends up in a URL.
+	mayBeV5 := secret == ""
 	if secret != "" {
 		var auth struct {
 			Session struct {
@@ -74,9 +94,12 @@ func fetchPiHole(ctx context.Context, cfg *config.PiHoleWidget) (any, error) {
 		if err != nil {
 			authErr = fmt.Errorf("v6 login request failed: %w", err)
 		} else {
-			defer resp.Body.Close()
+			payload, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+			// A response that was cut off proves nothing about the server.
+			mayBeV5 = readErr == nil && !isPiHoleV6Response(resp.StatusCode, payload)
 			if resp.StatusCode == http.StatusOK {
-				if err := json.NewDecoder(resp.Body).Decode(&auth); err != nil {
+				if err := json.Unmarshal(payload, &auth); err != nil {
 					authErr = fmt.Errorf("decode v6 login response: %w", err)
 				} else if auth.Session.SID == "" {
 					authErr = fmt.Errorf("v6 login returned no session id")
@@ -114,6 +137,13 @@ func fetchPiHole(ctx context.Context, cfg *config.PiHoleWidget) (any, error) {
 			DomainsBlocked: v6.Gravity.DomainsBeingBlocked,
 			Status:         v6.Status,
 		}, nil
+	}
+
+	if !mayBeV5 {
+		if authErr != nil {
+			return nil, fmt.Errorf("Pi-hole API is not reachable (%s): %w", authErr, summaryErr)
+		}
+		return nil, fmt.Errorf("Pi-hole API is not reachable: %w", summaryErr)
 	}
 
 	// Pi-hole v5 API.

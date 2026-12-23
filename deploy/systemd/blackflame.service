@@ -1,6 +1,6 @@
 [Unit]
 Description=Blackflame homelab dashboard
-Documentation=https://github.com/galq/blackflame
+Documentation=https://github.com/galq5/blackflame
 After=network-online.target
 Wants=network-online.target
 

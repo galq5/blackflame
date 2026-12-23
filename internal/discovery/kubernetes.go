@@ -62,7 +62,7 @@ func discoverKubernetes(ctx context.Context, cfg config.KubernetesDiscovery) ([]
 	items = append(items, routes...)
 	if routesErr != nil && !errors.Is(routesErr, errAPINotFound) {
 		if isOptionalAPIError(routesErr) || errors.Is(routesErr, errForbidden) {
-			return items, &PartialError{Err: routesErr}
+			return items, &PartialError{Err: routesErr, KeepPrefixes: []string{httpRouteIDPrefix}}
 		}
 	}
 	return items, nil
@@ -353,6 +353,10 @@ func deriveIngressURL(ingress ingress) string {
 	return scheme + "://" + rule.Host + path
 }
 
+// httpRouteIDPrefix separates HTTPRoute items from Ingress items, which use
+// "<namespace>/<name>:<index>".
+const httpRouteIDPrefix = "httproute:"
+
 type httpRouteList struct {
 	Metadata listMeta    `json:"metadata"`
 	Items    []httpRoute `json:"items"`
@@ -406,7 +410,7 @@ func httpRouteItems(route httpRoute) []config.DiscoveredItem {
 		}
 		items = append(items, config.DiscoveredItem{
 			Source:     config.SourceKubernetes,
-			ExternalID: "httproute:" + route.Metadata.Namespace + "/" + route.Metadata.Name + ":" + strconv.Itoa(index),
+			ExternalID: httpRouteIDPrefix + route.Metadata.Namespace + "/" + route.Metadata.Name + ":" + strconv.Itoa(index),
 			Name:       pick(names, index, route.Metadata.Name),
 			URL:        rawURL,
 			Icon:       pick(icons, index, "kubernetes"),

@@ -1367,6 +1367,9 @@ func TestIconVisibilityFiltersPrivateAndCustomIcons(t *testing.T) {
 		if response.StatusCode != want {
 			t.Fatalf("GET /icons/%s returned %d, want %d", name, response.StatusCode, want)
 		}
+		if cache := response.Header.Get("Cache-Control"); want == http.StatusOK && !strings.HasPrefix(cache, "private,") {
+			t.Fatalf("GET /icons/%s allows shared caching: %q", name, cache)
+		}
 	}
 	hitCount := func(name string) int {
 		hitsMu.Lock()
@@ -1402,5 +1405,26 @@ func TestIconVisibilityFiltersPrivateAndCustomIcons(t *testing.T) {
 	get(anonymous, "private-icon", http.StatusNotFound)
 	if got := hitCount("private-icon"); got != 1 {
 		t.Fatalf("anonymous request triggered another fetch of cached private icon: %d", got)
+	}
+}
+
+func TestHSTSOnlyCoversTheDashboardHost(t *testing.T) {
+	app, cleanup := testApp(t)
+	defer cleanup()
+	handler := New(app, "127.0.0.1:0", "", time.Second).Handler()
+	header := func(proto string) string {
+		request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		if proto != "" {
+			request.Header.Set("X-Forwarded-Proto", proto)
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		return recorder.Header().Get("Strict-Transport-Security")
+	}
+	if got := header(""); got != "" {
+		t.Fatalf("plain HTTP response sets HSTS: %q", got)
+	}
+	if got := header("https"); got != "max-age=31536000" {
+		t.Fatalf("unexpected HSTS policy: %q", got)
 	}
 }

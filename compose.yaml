@@ -1,6 +1,6 @@
 services:
   blackflame:
-    image: ghcr.io/galq/blackflame:latest
+    image: ghcr.io/galq5/blackflame:latest
     build: .
     container_name: blackflame
     ports:

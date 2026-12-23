@@ -66,3 +66,35 @@ func TestExportAndBackupRequireExistingDatabase(t *testing.T) {
 		t.Fatalf("export created a database in a missing data directory: %v", err)
 	}
 }
+
+func TestReadPasswordRejectsBlankSources(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "password")
+	for _, content := range []string{"", "\n", "  \t\r\n"} {
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("BLACKFLAME_PASSWORD_FILE", file)
+		t.Setenv("BLACKFLAME_PASSWORD", "")
+		if password, err := readPassword(); err == nil {
+			t.Fatalf("blank password file %q was accepted as %q", content, password)
+		}
+	}
+	if err := os.WriteFile(file, []byte("from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if password, err := readPassword(); err != nil || password != "from-file" {
+		t.Fatalf("password file: %q %v", password, err)
+	}
+
+	t.Setenv("BLACKFLAME_PASSWORD_FILE", "")
+	t.Setenv("BLACKFLAME_PASSWORD", "   ")
+	if password, err := readPassword(); err == nil {
+		t.Fatalf("blank BLACKFLAME_PASSWORD was accepted as %q", password)
+	}
+	// Compose passes an empty value when no password is set; that keeps the
+	// documented first-run setup.
+	t.Setenv("BLACKFLAME_PASSWORD", "")
+	if password, err := readPassword(); err != nil || password != "" {
+		t.Fatalf("unset password: %q %v", password, err)
+	}
+}

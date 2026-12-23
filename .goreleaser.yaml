@@ -60,3 +60,4 @@ release:
     ## Upgrade notes
 
     - **Existing sessions are invalidated once:** the session-credential migration (`00002`) rejects sessions created before this release. Log in again after upgrading. This is intentional so a changed password cannot leave older sessions active.
+    - **Blank password sources stop startup:** an empty `BLACKFLAME_PASSWORD_FILE` or a whitespace-only `BLACKFLAME_PASSWORD` is now an error instead of opening the first-run setup.

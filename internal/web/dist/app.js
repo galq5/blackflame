@@ -1,4 +1,7 @@
-import { esc, reorderItems, safeURL } from './app-helpers.js';
+import {
+  dashboardChanged, esc, formatEventTime, parsePrometheusQueries, reorderItems,
+  resolveThemeVariables, safeURL, themeOverrides,
+} from './app-helpers.js';
 
 const BASE = document.querySelector('meta[name="base"]')?.content || '/';
 const API = (path) => BASE + String(path).replace(/^\/+/, '');
@@ -57,6 +60,8 @@ const state = {
   settingsTab: 'theme',
   dragging: null,
   eventSource: null,
+  eventsAuthenticated: false,
+  eventsInterrupted: false,
   pollTimer: null,
   reconnectTimer: null,
   clockTimer: null,
@@ -64,6 +69,7 @@ const state = {
   configError: '',
   discovery: null,
   reloadTimer: null,
+  reloadDue: 0,
   themeVars: new Set(),
 };
 
@@ -251,8 +257,7 @@ function applyTheme() {
     variables: { ...(globalTheme.variables || {}), ...(boardTheme.variables || {}) },
   };
   const presetName = boardTheme.preset || globalTheme.preset || 'blackflame';
-  const preset = PRESETS[presetName] || PRESETS.blackflame;
-  const variables = { ...preset, ...(theme.variables || {}) };
+  const variables = resolveThemeVariables(PRESETS, globalTheme, boardTheme);
   const root = document.documentElement;
   const nextVars = new Set(Object.keys(variables));
   for (const key of state.themeVars) {
@@ -572,7 +577,7 @@ function renderWidgetBody(card) {
     return events.map((event) => `
       <div class="widget-row widget-event">
         <span><strong>${esc(event.summary)}</strong><small>${esc(event.location || '')}</small></span>
-        <span>${formatEventTime(event.start)}</span>
+        <span>${esc(formatEventTime(event))}</span>
       </div>
     `).join('') || '<div class="widget-meta">No upcoming events</div>';
   }
@@ -602,14 +607,6 @@ function formatBytes(value) {
     index++;
   }
   return `${bytes.toFixed(bytes >= 10 ? 0 : 1)} ${units[index]}`;
-}
-
-function formatEventTime(value) {
-  try {
-    return new Date(value).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' });
-  } catch {
-    return '';
-  }
 }
 
 function attachIconFallbacks() {
@@ -1255,23 +1252,7 @@ function collectSecret(prefix) {
 }
 
 function collectIntegrationsSettings() {
-  const queries = ($('[data-prometheus-queries]')?.value || '')
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const parts = line.split('|');
-      if (parts.length === 1) {
-        return { label: parts[0].trim(), query: '', unit: '' };
-      }
-      const label = parts.shift().trim();
-      if (parts.length === 1) {
-        return { label, query: parts[0].trim(), unit: '' };
-      }
-      const unit = parts.pop().trim();
-      return { label, query: parts.join('|').trim(), unit };
-    })
-    .filter((query) => query.label && query.query);
+  const queries = parsePrometheusQueries($('[data-prometheus-queries]')?.value);
   return {
     pihole: {
       ...collectWidgetBase('pihole'),
@@ -1339,9 +1320,10 @@ function collectThemeSettings() {
     if (input.value.trim()) variables[input.dataset.themeText] = input.value.trim();
     else delete variables[input.dataset.themeText];
   }
+  const preset = $('[data-theme-preset]')?.value || 'blackflame';
   return {
-    preset: $('[data-theme-preset]')?.value || 'blackflame',
-    variables,
+    preset,
+    variables: themeOverrides(PRESETS[preset] || PRESETS.blackflame, variables),
     customCss: $('[data-custom-css]')?.value || '',
   };
 }
@@ -1468,9 +1450,17 @@ async function refreshDiscovery() {
   }
 }
 
-async function load() {
+// load fetches and renders the dashboard. With onlyIfChanged it leaves the page
+// alone when nothing visible changed, so focus and open drags survive.
+async function load({ onlyIfChanged = false } = {}) {
   try {
     const boot = await api('api/v1/bootstrap');
+    if (onlyIfChanged && state.boot && !dashboardChanged(state.boot, boot)) {
+      state.auth.csrf = boot.csrf || null;
+      state.status = boot.status || {};
+      updateStatusDots();
+      return;
+    }
     state.boot = boot;
     state.config = boot.config;
     state.status = boot.status || {};
@@ -1488,7 +1478,9 @@ async function load() {
     applyTheme();
     render();
     document.title = `${currentBoard()?.name || branding().name} · ${branding().name}`;
-    if (!state.eventSource) connectEvents();
+    // The server fixes a stream's access level when it connects, so reconnect
+    // after a login to also receive events for private items.
+    if (!state.eventSource || state.eventsAuthenticated !== state.auth.authenticated) connectEvents();
     startPolling();
     loadWeather();
     loadWidgets();
@@ -1499,6 +1491,11 @@ async function load() {
       openLoginModal(true);
     }
   } catch (error) {
+    if (state.boot) {
+      // Keep the working dashboard when a background refresh fails.
+      scheduleReload({ delay: 10000, onlyIfChanged });
+      return;
+    }
     $('#app').innerHTML = `<div class="loading"><div><div class="spinner"></div><p>Could not load Blackflame.</p><p style="color:var(--bf-muted)">${esc(error.message)}</p><button class="btn primary" data-action="retry">Retry</button></div></div>`;
   }
 }
@@ -1528,12 +1525,18 @@ async function loadWeather() {
   }
 }
 
-function scheduleReload() {
-  if (state.reloadTimer) return;
+function scheduleReload({ delay = 250, onlyIfChanged = false } = {}) {
+  const due = Date.now() + delay;
+  if (state.reloadTimer) {
+    // A pending retry must not hold back a reload that is due sooner.
+    if (state.reloadDue <= due) return;
+    clearTimeout(state.reloadTimer);
+  }
+  state.reloadDue = due;
   state.reloadTimer = setTimeout(() => {
     state.reloadTimer = null;
-    load();
-  }, 250);
+    load({ onlyIfChanged });
+  }, delay);
 }
 
 function connectEvents() {
@@ -1541,10 +1544,14 @@ function connectEvents() {
   if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
   const source = new EventSource(API('api/v1/events'));
   state.eventSource = source;
+  state.eventsAuthenticated = state.auth.authenticated;
+  // Status polling stays active even while SSE is healthy. SSE is a fast path;
+  // the poll guarantees eventual convergence if the hub drops events for a slow
+  // subscriber. Config events have no such poll, so catch up after a gap.
   source.onopen = () => {
-    // Status polling stays active even while SSE is healthy. SSE is a fast
-    // path; the poll guarantees eventual convergence if the hub drops events
-    // for a slow subscriber.
+    if (!state.eventsInterrupted) return;
+    state.eventsInterrupted = false;
+    scheduleReload({ onlyIfChanged: true });
   };
   source.onmessage = (event) => {
     try {
@@ -1564,6 +1571,7 @@ function connectEvents() {
   source.onerror = () => {
     source.close();
     state.eventSource = null;
+    state.eventsInterrupted = true;
     startPolling();
     state.reconnectTimer = setTimeout(connectEvents, 10000);
   };
@@ -1611,14 +1619,21 @@ async function handleLogin(form, setup) {
   }
 }
 
+function clearSession() {
+  state.auth = { authenticated: false, setupRequired: false, csrf: null };
+  state.editing = false;
+  // Forget the private dashboard, so it is not kept on screen when the
+  // following load fails.
+  state.boot = null;
+}
+
 async function handleLogout() {
   try {
     await api('api/v1/auth/logout', { method: 'POST', body: {} });
   } catch {
     // Ignore network errors during logout.
   }
-  state.auth = { authenticated: false, setupRequired: false, csrf: null };
-  state.editing = false;
+  clearSession();
   await load();
 }
 
@@ -1632,8 +1647,7 @@ async function handleChangePassword(form) {
         newPassword: String(fd.get('newPassword') || ''),
       },
     });
-    state.auth = { authenticated: false, setupRequired: false, csrf: null };
-    state.editing = false;
+    clearSession();
     closeModal();
     await load();
     openLoginModal(false);
@@ -1646,8 +1660,7 @@ async function handleChangePassword(form) {
 async function handleLogoutAll() {
   try {
     await api('api/v1/auth/logout-all', { method: 'POST', body: {} });
-    state.auth = { authenticated: false, setupRequired: false, csrf: null };
-    state.editing = false;
+    clearSession();
     closeModal();
     await load();
     openLoginModal(false);

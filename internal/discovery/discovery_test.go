@@ -90,6 +90,10 @@ func TestDockerExternalIDUsesContainerNameAcrossRecreation(t *testing.T) {
 	if before[0].ExternalID != "immich:0" || before[1].ExternalID != "immich:1" {
 		t.Fatalf("unexpected external IDs: %+v", before)
 	}
+	// Older releases stored "<container ID>:<index>"; the store adopts those rows.
+	if before[0].LegacyExternalID != "old-container-id:0" || before[1].LegacyExternalID != "old-container-id:1" {
+		t.Fatalf("unexpected legacy external IDs: %+v", before)
+	}
 }
 
 func TestDockerExternalIDFallsBackToContainerIDWithoutName(t *testing.T) {
@@ -257,13 +261,15 @@ func TestDiscoverKubernetesIngress(t *testing.T) {
 type captureSink struct {
 	calls   int
 	items   []config.DiscoveredItem
+	keep    []string
 	changed bool
 	err     error
 }
 
-func (s *captureSink) UpsertDiscovered(_ context.Context, _ string, items []config.DiscoveredItem) (bool, error) {
+func (s *captureSink) UpsertDiscovered(_ context.Context, _ string, items []config.DiscoveredItem, keepPrefixes ...string) (bool, error) {
 	s.calls++
 	s.items = items
+	s.keep = keepPrefixes
 	return s.changed, s.err
 }
 
@@ -289,13 +295,16 @@ func TestFinishPreservesLastSuccessAndHandlesPartialErrors(t *testing.T) {
 
 	manager.finish(context.Background(), config.SourceDocker, []config.DiscoveredItem{
 		{ExternalID: "two"}, {ExternalID: "three"},
-	}, &PartialError{Err: errors.New("httproutes forbidden")})
+	}, &PartialError{Err: errors.New("httproutes forbidden"), KeepPrefixes: []string{"httproute:"}})
 	partial := manager.Status().Docker
 	if partial.Count != 2 || partial.Error == "" || partial.LastSync.IsZero() {
 		t.Fatalf("partial sync did not persist items or report the error: %+v", partial)
 	}
 	if sink.calls != 2 {
 		t.Fatalf("partial sync should upsert items, calls=%d", sink.calls)
+	}
+	if len(sink.keep) != 1 || sink.keep[0] != "httproute:" {
+		t.Fatalf("partial sync did not protect unreadable items: %v", sink.keep)
 	}
 }
 
@@ -386,5 +395,8 @@ func TestHTTPRouteForbiddenKeepsIngressItems(t *testing.T) {
 	}
 	if len(items) != 1 || items[0].Name != "photos" {
 		t.Fatalf("ingress items were discarded: %+v", items)
+	}
+	if len(partial.KeepPrefixes) != 1 || partial.KeepPrefixes[0] != httpRouteIDPrefix {
+		t.Fatalf("known HTTPRoute items are not protected: %v", partial.KeepPrefixes)
 	}
 }
