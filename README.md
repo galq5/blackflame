@@ -4,6 +4,8 @@
 
 A self-hosted homelab dashboard: a Flame-compatible startpage with Kubernetes and Docker discovery, live service status, and a single static binary.
 
+![Blackflame dashboard with widgets, pinned services, and live status](docs/images/dashboard.webp)
+
 > **Status:** 0.1 is implemented and usable. The repository contains the Go server, the embedded SPA, tests, container packaging, a Helm chart, and release automation. The license is still to be decided.
 
 ## Why Blackflame
@@ -19,6 +21,16 @@ Flame is a great startpage, but it carries a Node.js runtime, a React/Redux fron
 - One-click import of an existing Flame `db.sqlite`.
 - Local icon cache from a pinned [dashboard-icons](https://github.com/homarr-labs/dashboard-icons) revision, so icons do not depend on a CDN at page load.
 - A dependency-free ES module frontend embedded into the binary; no Node toolchain is required to build or run it.
+
+## Screenshots
+
+| Light theme | Edit mode |
+| --- | --- |
+| ![Dashboard in the light theme](docs/images/light-theme.webp) | ![Edit mode with reorder, edit, and delete controls](docs/images/edit-mode.webp) |
+| **Theme settings** | **Search** |
+| ![Theme settings with preset and color controls](docs/images/settings.webp) | ![Search results filtered while typing](docs/images/search.webp) |
+
+The services and numbers shown are demo data.
 
 ## Quick start
 
