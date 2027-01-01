@@ -83,7 +83,7 @@ jobs:
           sbom: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - uses: sigstore/cosign-installer@v4
+      - uses: sigstore/cosign-installer@v4.1.4
       - name: Sign images
         run: |
           cosign sign --yes ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}
