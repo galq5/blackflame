@@ -86,22 +86,11 @@ next chart version.
 OCI repositories are registered one chart at a time. If you publish more
 charts, add a separate Artifact Hub repository for each.
 
-To earn the Verified Publisher badge, push an `artifacthub-repo.yml` file
-containing the repository ID from the Artifact Hub control panel to the
-special `artifacthub.io` tag:
-
-```sh
-oras push ghcr.io/galq5/blackflame/charts/blackflame:artifacthub.io \
-  --config /dev/null:application/vnd.cncf.artifacthub.config.v1+yaml \
-  artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml
-```
-
-```yaml
-repositoryID: <id-from-artifact-hub>
-owners:
-  - name: <artifact-hub-username>
-    email: <artifact-hub-email>
-```
+The Verified publisher label comes from `deploy/helm/artifacthub-repo.yml`, which
+holds the repository ID from the Artifact Hub control panel. The `Artifact Hub
+metadata` workflow pushes it to the chart's `artifacthub.io` tag whenever the file
+changes on `master`, and can also be started by hand. Artifact Hub applies it the
+next time it processes the repository.
 
 ## Installing a release
 
