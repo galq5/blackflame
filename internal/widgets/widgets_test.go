@@ -345,6 +345,63 @@ func TestPrometheusAndCache(t *testing.T) {
 	}
 }
 
+func TestCardsKeepOrderWhenFirstWidgetIsSlow(t *testing.T) {
+	othersServed := make(chan struct{})
+	var pending atomic.Int32
+	pending.Store(2)
+	served := func() {
+		if pending.Add(-1) == 0 {
+			close(othersServed)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/stats/summary":
+			// Finish last, well after the widgets listed behind this one.
+			select {
+			case <-othersServed:
+				time.Sleep(50 * time.Millisecond)
+			case <-time.After(5 * time.Second):
+			}
+			_, _ = io.WriteString(w, `{"queries":{"total":1}}`)
+		case "/api/v1/query":
+			_, _ = io.WriteString(w, `{"status":"success","data":{"result":[]}}`)
+			served()
+		case "/feed.ics":
+			_, _ = io.WriteString(w, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n")
+			served()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	enabled := config.WidgetBase{Enabled: true}
+	cfg := config.Widgets{
+		PiHole: &config.PiHoleWidget{WidgetBase: enabled, URL: server.URL},
+		Prometheus: &config.PrometheusWidget{
+			WidgetBase: enabled,
+			URL:        server.URL,
+			Queries:    []config.PrometheusQuery{{Label: "Up", Query: "up"}},
+		},
+		Calendar: &config.CalendarWidget{WidgetBase: enabled, URL: server.URL + "/feed.ics", Days: 7, MaxEvents: 5},
+	}
+	manager := New(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	// The first round fetches, the later ones are served from the cache.
+	for round := range 20 {
+		var got []string
+		for _, card := range manager.Cards(context.Background(), cfg, false) {
+			if card.Error != "" {
+				t.Fatalf("round %d: %s failed: %s", round, card.Type, card.Error)
+			}
+			got = append(got, card.Type)
+		}
+		if order := strings.Join(got, ","); order != "pihole,prometheus,calendar" {
+			t.Fatalf("round %d: unexpected card order %s", round, order)
+		}
+	}
+}
+
 func TestCalendar(t *testing.T) {
 	start := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
 	ics := strings.Join([]string{

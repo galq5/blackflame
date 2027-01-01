@@ -132,14 +132,18 @@ func (m *Manager) Cards(ctx context.Context, widgets config.Widgets, publicOnly 
 		return []Card{}
 	}
 
-	results := make(chan Card, len(visible))
-	for _, job := range visible {
-		job := job
+	// Each job fills its own slot, so the cards keep the order above no matter
+	// which fetch finishes first.
+	cards := make([]Card, len(visible))
+	var wg sync.WaitGroup
+	for i, job := range visible {
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			defer func() {
 				if recovered := recover(); recovered != nil {
 					m.logger.Error("widget panicked", "type", job.widgetType, "panic", recovered)
-					results <- Card{
+					cards[i] = Card{
 						Type:      job.widgetType,
 						Title:     job.title,
 						Public:    job.public,
@@ -148,13 +152,10 @@ func (m *Manager) Cards(ctx context.Context, widgets config.Widgets, publicOnly 
 					}
 				}
 			}()
-			results <- m.card(ctx, job)
+			cards[i] = m.card(ctx, job)
 		}()
 	}
-	cards := make([]Card, 0, len(visible))
-	for range visible {
-		cards = append(cards, <-results)
-	}
+	wg.Wait()
 	if publicOnly {
 		for i := range cards {
 			if cards[i].Error != "" {
