@@ -6,7 +6,7 @@ A self-hosted homelab dashboard: a Flame-compatible startpage with Kubernetes an
 
 ![Blackflame dashboard with widgets, pinned services, and live status](docs/images/dashboard.webp)
 
-> **Status:** 0.1 is implemented and usable. The repository contains the Go server, the embedded SPA, tests, container packaging, a Helm chart, and release automation. The license is still to be decided.
+> **Status:** 0.1 is implemented and usable. The repository contains the Go server, the embedded SPA, tests, container packaging, a Helm chart, and release automation.
 
 ## Why Blackflame
 
@@ -142,4 +142,4 @@ The frontend is plain HTML/CSS/ES modules under `internal/web/dist`, embedded wi
 
 ## License
 
-TBD. MIT and Apache-2.0 are the candidates. No license has been chosen yet.
+[MIT](LICENSE)

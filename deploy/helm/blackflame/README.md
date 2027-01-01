@@ -1,13 +1,47 @@
 # Blackflame Helm chart
 
+[Blackflame](https://github.com/galq5/blackflame) is a self-hosted homelab
+dashboard: a Flame-compatible startpage with Kubernetes and Docker discovery,
+live service status, and a single static binary.
+
+## Install
+
+Helm 3.8 or newer is required.
+
 ```sh
-helm install blackflame deploy/helm/blackflame \
-  --namespace blackflame --create-namespace \
+helm install blackflame oci://ghcr.io/galq5/blackflame/charts/blackflame \
+  --namespace blackflame --create-namespace
+```
+
+Then open the dashboard and set an edit password on the first-run setup screen.
+Until you do, anyone who can reach the dashboard can set it. To set the password
+up front, create a secret with a `password` key before installing:
+
+```sh
+kubectl create namespace blackflame
+kubectl -n blackflame create secret generic blackflame-auth \
+  --from-literal=password='change-me'
+
+helm install blackflame oci://ghcr.io/galq5/blackflame/charts/blackflame \
+  --namespace blackflame \
   --set existingSecret=blackflame-auth
 ```
 
-The secret must contain a `password` key. In UI mode, you can also omit the
-secret and set the password through the first-run setup screen.
+See [values.yaml](https://github.com/galq5/blackflame/blob/HEAD/deploy/helm/blackflame/values.yaml)
+for every option. To install from a clone of the repository, use
+`deploy/helm/blackflame` in place of the `oci://` address.
+
+## Upgrade and uninstall
+
+```sh
+helm upgrade blackflame oci://ghcr.io/galq5/blackflame/charts/blackflame \
+  --namespace blackflame --reuse-values
+helm uninstall blackflame --namespace blackflame
+```
+
+Uninstalling also deletes the PVC the chart created, including the dashboard
+data. Export or back up first, or manage the volume yourself with
+`persistence.existingClaim`.
 
 ## Modes
 
@@ -17,7 +51,7 @@ SQLite is authoritative. The chart creates a `ReadWriteOnce` PVC and mounts it a
 `/data`.
 
 ```sh
-helm install blackflame deploy/helm/blackflame \
+helm install blackflame oci://ghcr.io/galq5/blackflame/charts/blackflame \
   --set mode=ui \
   --set persistence.size=2Gi
 ```
@@ -28,13 +62,16 @@ YAML is authoritative and the UI is read-only. Provide the YAML inline or point
 to an existing ConfigMap:
 
 ```sh
-helm install blackflame deploy/helm/blackflame \
+helm install blackflame oci://ghcr.io/galq5/blackflame/charts/blackflame \
   --set mode=gitops \
-  --set-file config=examples/blackflame.yaml
+  --set-file config=blackflame.yaml
 ```
 
+Start from the
+[example config](https://github.com/galq5/blackflame/blob/HEAD/examples/blackflame.yaml).
+
 ```sh
-helm install blackflame deploy/helm/blackflame \
+helm install blackflame oci://ghcr.io/galq5/blackflame/charts/blackflame \
   --set mode=gitops \
   --set existingConfigMap=blackflame-config
 ```
@@ -56,7 +93,8 @@ the cluster-wide nodes/pods permissions.
 To mount the dashboard under a path, set `basePath`:
 
 ```sh
-helm install blackflame deploy/helm/blackflame --set basePath=/blackflame
+helm install blackflame oci://ghcr.io/galq5/blackflame/charts/blackflame \
+  --set basePath=/blackflame
 ```
 
 Health, readiness, and metrics remain available at `/healthz`, `/readyz`, and

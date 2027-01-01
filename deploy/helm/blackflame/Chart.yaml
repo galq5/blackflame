@@ -14,3 +14,21 @@ keywords:
   - startpage
   - kubernetes
   - docker
+maintainers:
+  - name: galq5
+    url: https://github.com/galq5
+annotations:
+  artifacthub.io/license: MIT
+  artifacthub.io/category: web-applications
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://github.com/galq5/blackflame#documentation
+    - name: support
+      url: https://github.com/galq5/blackflame/issues
+  artifacthub.io/screenshots: |
+    - title: Dashboard
+      url: https://raw.githubusercontent.com/galq5/blackflame/HEAD/docs/images/dashboard.webp
+    - title: Light theme
+      url: https://raw.githubusercontent.com/galq5/blackflame/HEAD/docs/images/light-theme.webp
+    - title: Edit mode
+      url: https://raw.githubusercontent.com/galq5/blackflame/HEAD/docs/images/edit-mode.webp

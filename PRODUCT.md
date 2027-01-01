@@ -11,7 +11,7 @@ It ships as:
 - a Docker Compose deployment;
 - a Helm chart for Kubernetes.
 
-The project is intended to be open source; the license is still to be decided.
+The project is open source under the [MIT license](LICENSE).
 
 ## 2. Problem
 
@@ -327,7 +327,6 @@ For 0.1:
 ## 12. Open decisions
 
 - Frontend: 0.1 uses a dependency-free ES module SPA so the build stays Node-free. A future Svelte 5 + Vite or React 19 + Vite migration remains possible; the API is frontend-agnostic.
-- License: MIT versus Apache-2.0.
 - Project name and domain availability.
 - Metrics are exposed on the main port in 0.1; a separate metrics listener/token is a later option.
 - Standalone Kubernetes discovery: explicit API/token/CA settings fields first; kubeconfig parsing later.

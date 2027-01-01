@@ -91,6 +91,9 @@ jobs:
 
   chart:
     name: Helm chart
+    # The chart points at the image with the same version, so never publish it
+    # when the image build failed.
+    needs: container
     runs-on: ubuntu-latest
     permissions:
       contents: read
