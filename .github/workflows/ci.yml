@@ -32,6 +32,9 @@ jobs:
         uses: golang/govulncheck-action@v1
         with:
           go-package: ./...
+          # The steps above already checked out the code and restored the cache.
+          repo-checkout: false
+          cache: false
 
   frontend:
     name: Frontend tests
