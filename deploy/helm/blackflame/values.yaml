@@ -31,6 +31,10 @@ persistence:
   size: 1Gi
   storageClass: ""
   existingClaim: ""
+  # Keep the volume when the release is uninstalled or the chart stops creating
+  # it, with Helm and Argo CD. Delete the PVC yourself when you no longer need it.
+  keep: true
+  annotations: {}
 
 serviceAccount:
   create: true

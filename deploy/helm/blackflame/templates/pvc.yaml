@@ -5,6 +5,15 @@ metadata:
   name: {{ include "blackflame.fullname" . }}-data
   labels:
     {{- include "blackflame.labels" . | nindent 4 }}
+  {{- $keep := dict }}
+  {{- /* "helm upgrade --reuse-values" drops new defaults, so unset means keep. */}}
+  {{- if ne (toString .Values.persistence.keep) "false" }}
+  {{- $keep = dict "helm.sh/resource-policy" "keep" "argocd.argoproj.io/sync-options" "Prune=false,Delete=false" }}
+  {{- end }}
+  {{- with merge (dict) (.Values.persistence.annotations | default dict) $keep }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   accessModes:
     - {{ .Values.persistence.accessMode | quote }}

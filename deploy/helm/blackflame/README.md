@@ -39,9 +39,17 @@ helm upgrade blackflame oci://ghcr.io/galq5/blackflame/charts/blackflame \
 helm uninstall blackflame --namespace blackflame
 ```
 
-Uninstalling also deletes the PVC the chart created, including the dashboard
-data. Export or back up first, or manage the volume yourself with
-`persistence.existingClaim`.
+The PVC with the dashboard data is kept when you uninstall the release, switch
+to GitOps mode, or turn persistence off. This also holds for Argo CD, which
+reports the app as out of sync while a kept PVC is no longer part of the chart.
+Deleting the namespace still deletes the PVC. To remove the data for good:
+
+```sh
+kubectl -n blackflame delete pvc blackflame-data
+```
+
+Set `persistence.keep=false` to delete the PVC together with the release, or
+manage the volume yourself with `persistence.existingClaim`.
 
 ## Modes
 
