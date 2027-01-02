@@ -105,3 +105,25 @@ export function dashboardChanged(previous, next) {
   ]);
   return relevant(previous) !== relevant(next);
 }
+
+// findIcons picks the icons the picker shows. Without a query that is the
+// user's uploads and the popular icons; a query searches everything, best
+// matches first. total counts all matches, including those over the limit.
+export function findIcons(list, query, limit = 96) {
+  const uploads = list?.uploads || [];
+  const popular = list?.popular || [];
+  const needle = String(query || '').trim().toLowerCase().replace(/\s+/g, '-');
+  if (!needle) {
+    const names = [...new Set([...uploads, ...popular])];
+    return { names, total: names.length };
+  }
+  const rank = (name) => {
+    if (name === needle) return 0;
+    if (name.startsWith(needle)) return 1;
+    return name.includes(`-${needle}`) ? 2 : 3;
+  };
+  const matches = [...new Set([...uploads, ...popular, ...(list?.catalog || [])])]
+    .filter((name) => name.toLowerCase().includes(needle))
+    .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  return { names: matches.slice(0, limit), total: matches.length };
+}

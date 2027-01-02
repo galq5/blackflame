@@ -189,3 +189,112 @@ func TestGetForRespectsVisibleConfigEvenWithCachedIcons(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func testService(t *testing.T, baseURL string) *Service {
+	t.Helper()
+	db, err := store.OpenSQLite(filepath.Join(t.TempDir(), "icons.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := store.Migrate(context.Background(), db); err != nil {
+		t.Fatal(err)
+	}
+	return New(db, baseURL, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+func TestCatalogIsSortedValidAndCoversCuratedIcons(t *testing.T) {
+	names := Catalog()
+	if len(names) < 4000 {
+		t.Fatalf("catalog has only %d names", len(names))
+	}
+	for i, name := range names {
+		if !iconNameRE.MatchString(name) {
+			t.Errorf("catalog name %q cannot be requested", name)
+		}
+		if strings.HasPrefix(name, "custom-") {
+			t.Errorf("catalog name %q collides with uploads", name)
+		}
+		if i > 0 && names[i-1] >= name {
+			t.Errorf("catalog is not sorted and unique at %q", name)
+		}
+	}
+	for _, name := range Curated() {
+		if _, ok := catalogSet()[name]; !ok {
+			t.Errorf("curated icon %q is not in the catalog", name)
+		}
+	}
+}
+
+func TestGetFallsBackToOtherFormats(t *testing.T) {
+	const png = "\x89PNG\r\n\x1a\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/svg/unsafe.svg":
+			w.Header().Set("Content-Type", "image/svg+xml")
+			_, _ = io.WriteString(w, `<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)
+		case "/svg/mislabelled.svg":
+			w.Header().Set("Content-Type", "image/svg+xml")
+			_, _ = io.WriteString(w, png)
+		case "/png/png-only.png", "/png/unsafe.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = io.WriteString(w, png)
+		case "/png/huge.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = io.WriteString(w, png+strings.Repeat("x", maxIconBytes))
+		case "/webp/huge.webp":
+			w.Header().Set("Content-Type", "image/webp")
+			_, _ = io.WriteString(w, "webp")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	service := testService(t, upstream.URL+"/svg")
+	service.SetAllowed(func(string) bool { return true })
+
+	for _, name := range []string{"png-only", "unsafe", "mislabelled"} {
+		content, err := service.Get(context.Background(), name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if content.ContentType != "image/png" || string(content.Bytes) != png {
+			t.Fatalf("%s: unexpected content %+v", name, content)
+		}
+	}
+	if content, err := service.Get(context.Background(), "huge"); err != nil || content.ContentType != "image/webp" {
+		t.Fatalf("oversized PNG did not fall back to WebP: %q %v", content.ContentType, err)
+	}
+	if _, err := service.Get(context.Background(), "absent"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("absent icon returned %v", err)
+	}
+}
+
+func TestOnlyAdminsFetchFromTheCatalog(t *testing.T) {
+	var requests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "image/svg+xml")
+		_, _ = io.WriteString(w, `<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0h1v1z"/></svg>`)
+	}))
+	defer upstream.Close()
+	service := testService(t, upstream.URL)
+	ctx := context.Background()
+	cfg := config.Default()
+
+	if _, err := service.GetFor(ctx, "mailhog", Access{Config: cfg}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("anonymous catalog icon returned %v", err)
+	}
+	if _, err := service.GetFor(ctx, "not-in-the-catalog", Access{Config: cfg, Admin: true}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unknown icon returned %v", err)
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("blocked icons reached upstream %d times", requests.Load())
+	}
+	if _, err := service.GetFor(ctx, "mailhog", Access{Config: cfg, Admin: true}); err != nil {
+		t.Fatalf("admin catalog icon: %v", err)
+	}
+	if _, err := service.GetFor(ctx, "mailhog", Access{Config: cfg}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("anonymous read a cached catalog icon: %v", err)
+	}
+}

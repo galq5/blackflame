@@ -285,6 +285,7 @@ Runtime flags are not content config: `--listen`, `--data`, `--config`, `--base-
 | `POST /api/v1/import/flame` | Upload and import a Flame database |
 | `GET /api/v1/export` | Export current content as YAML |
 | `POST /api/v1/discovery/refresh` | Trigger discovery |
+| `GET /api/v1/icons` | Icon names for the picker; uploads and the full list only for admins |
 | `POST /api/v1/icons` | Upload a custom icon |
 | `PATCH /api/v1/settings` | Branding, layout, theme, widgets, search, weather, discovery, status settings |
 
@@ -420,8 +421,9 @@ Pages:
 
 - Source: `homarr-labs/dashboard-icons`, Apache-2.0.
 - Pin a commit or tag for reproducibility; allow a custom base URL for offline mirrors.
-- Embed a curated icon list at build time for the picker; arbitrary slugs are supported.
-- Fetch only selected icons at runtime.
+- Embed a curated icon list and the names of all icons in the pinned revision for the picker; arbitrary slugs are supported. `scripts/update-icon-names.sh` regenerates the names when the pin changes.
+- Fetch icons at runtime only when they are used or shown in the picker. Anonymous visitors can only trigger fetches for curated icons and icons of visible content.
+- Prefer SVG; use the PNG when there is no SVG or it fails sanitization, and the WebP when the PNG is over the size limit.
 - Store bytes, content type, source URL, ETag, and fetch time in SQLite.
 - Serve `GET /icons/{name}` with immutable cache headers and an ETag.
 - Fallback: generated letter tile with a deterministic color.
@@ -430,7 +432,7 @@ Pages:
   - allowed types: PNG, WebP, JPEG, sanitized SVG;
   - strip scripts, event handlers, external references, and embedded HTML from SVG;
   - serve with `X-Content-Type-Options: nosniff` and a restrictive CSP.
-- Attribution for dashboard-icons in the README and About page.
+- Attribution for dashboard-icons in the README, the About page, and the icon picker.
 
 ## 13. Authentication and security
 

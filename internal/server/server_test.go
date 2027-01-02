@@ -1428,3 +1428,44 @@ func TestHSTSOnlyCoversTheDashboardHost(t *testing.T) {
 		t.Fatalf("unexpected HSTS policy: %q", got)
 	}
 }
+
+func TestIconListIncludesUploadsOnlyForAdmins(t *testing.T) {
+	app, cleanup := testApp(t)
+	defer cleanup()
+	upload, err := app.Icons.Upload(context.Background(), "mine.svg", strings.NewReader(`<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0h1v1z"/></svg>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(New(app, "127.0.0.1:0", "", time.Second).Handler())
+	defer ts.Close()
+
+	type iconList struct{ Icons, Uploads, Catalog []string }
+	list := func(client *http.Client) iconList {
+		t.Helper()
+		response, err := client.Get(ts.URL + "/api/v1/icons")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		var got iconList
+		if err := json.NewDecoder(response.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	if got := list(&http.Client{}); len(got.Icons) == 0 || got.Uploads != nil || got.Catalog != nil {
+		t.Fatalf("anonymous list has %d icons, uploads %v, %d catalog names", len(got.Icons), got.Uploads, len(got.Catalog))
+	}
+
+	jar, _ := cookiejar.New(nil)
+	admin := &http.Client{Jar: jar}
+	setup, err := admin.Post(ts.URL+"/api/v1/auth/setup", "application/json", bytes.NewBufferString(`{"password":"testpass123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup.Body.Close()
+	if got := list(admin); len(got.Uploads) != 1 || got.Uploads[0] != upload || len(got.Catalog) <= len(got.Icons) {
+		t.Fatalf("admin list has uploads %v, %d catalog names", got.Uploads, len(got.Catalog))
+	}
+}

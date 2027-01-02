@@ -219,7 +219,7 @@ Blackflame is not trying to replace Homepage, Glance, Homarr, Grafana, or Uptime
 ### Icons
 
 - The default source is a pinned revision of `homarr-labs/dashboard-icons`.
-- A curated icon list is embedded for the picker; arbitrary dashboard-icons slugs can be entered and are fetched on demand.
+- The picker starts with popular icons and the user's uploads, and searches the names of all icons in the pinned revision, which are embedded. Arbitrary slugs can be entered and are fetched on demand.
 - Selected icons are fetched on demand, stored in SQLite, and served locally.
 - Icons are served with long-lived cache headers and an ETag.
 - Custom uploads are size-limited, content-type validated, and sanitized for SVG.

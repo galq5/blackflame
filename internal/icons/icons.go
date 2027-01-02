@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	_ "embed"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -204,13 +205,16 @@ func (s *Service) get(ctx context.Context, name string, allowed func(string) boo
 	if strings.HasPrefix(name, "custom-") {
 		return Content{}, sql.ErrNoRows
 	}
+	// Admins browse the whole catalog in the picker. Anonymous visitors still
+	// reach upstream only for curated icons and icons used by visible content.
+	if !permitted && trusted {
+		_, permitted = catalogSet()[name]
+	}
 	if !permitted || s.recentlyMissing(name) {
 		return Content{}, sql.ErrNoRows
 	}
 
-	baseURL := s.currentBaseURL()
-	for _, ext := range []string{".svg", ".png"} {
-		url := baseURL + "/" + name + ext
+	for _, url := range sourceURLs(s.currentBaseURL(), name) {
 		content, err := s.fetch(ctx, name, url)
 		if err == nil {
 			s.clearMissing(name)
@@ -323,6 +327,18 @@ func (s *Service) fromDB(ctx context.Context, name string) (Content, error) {
 	return content, nil
 }
 
+// sourceURLs lists where an icon may live, in order of preference.
+// dashboard-icons keeps each format in its own directory, and about a fifth of
+// its icons have no SVG. The PNG also covers SVGs that the sanitizer rejects,
+// and the WebP covers PNGs over the size limit.
+func sourceURLs(baseURL, name string) []string {
+	urls := []string{baseURL + "/" + name + ".svg", baseURL + "/" + name + ".png"}
+	if root, ok := strings.CutSuffix(baseURL, "/svg"); ok {
+		urls = append(urls, root+"/png/"+name+".png", root+"/webp/"+name+".webp")
+	}
+	return urls
+}
+
 var errNotFound = errors.New("icon not found")
 
 func (s *Service) fetch(ctx context.Context, name, rawURL string) (Content, error) {
@@ -354,13 +370,18 @@ func (s *Service) fetch(ctx context.Context, name, rawURL string) (Content, erro
 		contentType = http.DetectContentType(data)
 	}
 	contentType = strings.TrimSpace(strings.Split(contentType, ";")[0])
-	if contentType == "image/svg+xml" {
+	// Some upstream .svg files are really PNGs.
+	if contentType == "image/svg+xml" && http.DetectContentType(data) == "image/png" {
+		contentType = "image/png"
+	}
+	switch contentType {
+	case "image/svg+xml":
 		data, err = sanitizeSVG(data)
 		if err != nil {
 			return Content{}, err
 		}
-	}
-	if contentType != "image/svg+xml" && contentType != "image/png" {
+	case "image/png", "image/webp":
+	default:
 		return Content{}, fmt.Errorf("unsupported icon type %q", contentType)
 	}
 	if err := s.store(ctx, name, contentType, data, rawURL, resp.Header.Get("ETag")); err != nil {
@@ -499,6 +520,48 @@ func filepathExt(name string) string {
 // accepted by Get when content references them.
 func Curated() []string {
 	return curatedNames()
+}
+
+// names.txt lists every icon in the pinned dashboard-icons revision. Regenerate
+// it with scripts/update-icon-names.sh when that revision changes.
+//
+//go:embed names.txt
+var catalogText string
+
+var catalogNames = sync.OnceValue(func() []string { return strings.Fields(catalogText) })
+
+var catalogSet = sync.OnceValue(func() map[string]struct{} {
+	set := make(map[string]struct{}, len(catalogNames()))
+	for _, name := range catalogNames() {
+		set[name] = struct{}{}
+	}
+	return set
+})
+
+// Catalog returns the names of all icons the picker can search.
+func Catalog() []string {
+	return catalogNames()
+}
+
+// Uploads returns the names of custom icons, newest first.
+func (s *Service) Uploads(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT name FROM icons WHERE name LIKE 'custom-%' ORDER BY fetched_at DESC, name`)
+	if err != nil {
+		return nil, fmt.Errorf("list uploaded icons: %w", err)
+	}
+	defer rows.Close()
+	names := []string{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("list uploaded icons: %w", err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list uploaded icons: %w", err)
+	}
+	return names, nil
 }
 
 var curatedCache = sync.OnceValue(func() map[string]struct{} {

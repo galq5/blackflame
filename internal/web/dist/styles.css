@@ -973,7 +973,7 @@ button:disabled {
 
 .icon-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
   gap: 8px;
   max-height: 330px;
   overflow: auto;
@@ -982,10 +982,12 @@ button:disabled {
 
 .icon-option {
   display: grid;
+  /* Without this the column grows to fit long names and pushes the icon off. */
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   gap: 6px;
   min-height: 82px;
-  padding: 8px;
+  padding: 8px 5px;
   border: 1px solid var(--bf-border);
   border-radius: 11px;
   background: color-mix(in srgb, var(--bf-surface2) 55%, transparent);
@@ -1005,6 +1007,30 @@ button:disabled {
   width: 32px;
   height: 32px;
   object-fit: contain;
+}
+
+.icon-option span {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.icon-more {
+  grid-column: 1 / -1;
+  margin: 6px 0;
+  color: var(--bf-muted);
+  font-size: 0.75rem;
+  text-align: center;
+}
+
+.icon-credit {
+  margin: 12px 0 0;
+  color: var(--bf-muted);
+  font-size: 0.75rem;
+}
+
+.icon-credit a {
+  color: var(--bf-text);
+  text-decoration: underline;
 }
 
 .color-row {

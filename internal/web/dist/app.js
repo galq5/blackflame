@@ -1,6 +1,6 @@
 import {
-  dashboardChanged, esc, formatEventTime, parsePrometheusQueries, reorderItems,
-  resolveThemeVariables, safeURL, themeOverrides,
+  dashboardChanged, esc, findIcons, formatEventTime, parsePrometheusQueries,
+  reorderItems, resolveThemeVariables, safeURL, themeOverrides,
 } from './app-helpers.js';
 
 const BASE = document.querySelector('meta[name="base"]')?.content || '/';
@@ -56,6 +56,7 @@ const state = {
   widgetsTimer: null,
   iconList: null,
   iconTarget: null,
+  iconSearchTimer: null,
   settings: null,
   settingsTab: 'theme',
   dragging: null,
@@ -1180,15 +1181,20 @@ async function openIconPicker(targetId) {
   try {
     if (!state.iconList) {
       const response = await api('api/v1/icons');
-      state.iconList = response.icons || [];
+      state.iconList = {
+        popular: response.icons || [],
+        uploads: response.uploads || [],
+        catalog: response.catalog || [],
+      };
     }
     openModal(`
-      ${modalHeader('Choose an icon', 'Search dashboard-icons or use a custom slug.')}
+      ${modalHeader('Choose an icon', 'Search for an app, or upload your own image.')}
       <div class="modal-body">
-        <div class="field"><input data-icon-search placeholder="Search icons…" autofocus></div>
+        <div class="field"><input data-icon-search placeholder="Search ${state.iconList.catalog.length.toLocaleString()} icons…" aria-label="Search icons" autofocus></div>
         <div class="icon-grid" data-icon-grid style="margin-top:14px"></div>
+        <p class="icon-credit">Icons by <a href="https://dashboardicons.com" target="_blank" rel="noopener noreferrer">Dashboard Icons</a> from Homarr Labs. If a newer icon isn't listed here, download it there and upload it.</p>
         <div class="form-grid" style="margin-top:16px">
-          <div class="field"><label>Custom slug</label><input data-custom-icon placeholder="my-service"></div>
+          <div class="field"><label>Custom slug</label><input data-custom-icon placeholder="tautulli"></div>
           <div class="field"><label>Upload</label><input type="file" data-icon-upload accept="image/png,image/jpeg,image/webp,image/svg+xml"></div>
         </div>
       </div>
@@ -1206,14 +1212,17 @@ async function openIconPicker(targetId) {
 function renderIconGrid(filter) {
   const grid = $('[data-icon-grid]');
   if (!grid) return;
-  const needle = filter.toLowerCase();
-  const icons = (state.iconList || []).filter((name) => name.toLowerCase().includes(needle));
-  grid.innerHTML = icons.map((name) => `
+  const { names, total } = findIcons(state.iconList, filter);
+  grid.scrollTop = 0;
+  grid.innerHTML = names.map((name) => `
     <button type="button" class="icon-option" data-action="pick-icon" data-icon="${esc(name)}">
       <img src="${esc(`${BASE}icons/${encodeURIComponent(name)}`)}" alt="" loading="lazy">
       <span>${esc(name)}</span>
     </button>
   `).join('') || '<div class="empty">No icons match.</div>';
+  if (total > names.length) {
+    grid.insertAdjacentHTML('beforeend', `<p class="icon-more">Showing ${names.length} of ${total.toLocaleString()} matches. Type more to narrow them down.</p>`);
+  }
   attachIconFallbacks();
 }
 
@@ -1227,9 +1236,7 @@ async function uploadIcon(file) {
   const form = new FormData();
   form.append('icon', file);
   const response = await api('api/v1/icons', { method: 'POST', body: form });
-  if (state.iconList && !state.iconList.includes(response.name)) {
-    state.iconList.push(response.name);
-  }
+  state.iconList?.uploads.unshift(response.name);
   setIconTarget(response.name);
   toast('Icon uploaded', 'success');
 }
@@ -1907,7 +1914,11 @@ document.addEventListener('input', (event) => {
     renderSearchResults();
   }
   if (event.target.matches('[data-icon-search]')) {
-    renderIconGrid(event.target.value);
+    // Wait for a pause in typing so that every keystroke does not load a new
+    // page of icons.
+    clearTimeout(state.iconSearchTimer);
+    const query = event.target.value;
+    state.iconSearchTimer = setTimeout(() => renderIconGrid(query), 200);
   }
   if (event.target.matches('[data-theme-var]')) {
     const text = $(`[data-theme-text="${event.target.dataset.themeVar}"]`);

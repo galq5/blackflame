@@ -357,8 +357,20 @@ func (s *Server) handleIcon(w http.ResponseWriter, r *http.Request) {
 	s.app.Icons.ServeHTTPFor(w, r, icons.Access{Config: cfg, Admin: authenticated})
 }
 
-func (s *Server) handleIconList(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"icons": icons.Curated()})
+func (s *Server) handleIconList(w http.ResponseWriter, r *http.Request) {
+	response := map[string]any{"icons": icons.Curated()}
+	// Upload names belong to private content, and only admins can load icons
+	// from the full catalog.
+	if s.sessionFromRequest(r.Context(), r) != nil {
+		uploads, err := s.app.Icons.Uploads(r.Context())
+		if err != nil {
+			s.handleStoreError(w, err)
+			return
+		}
+		response["uploads"] = uploads
+		response["catalog"] = icons.Catalog()
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *Server) handleIconUpload(w http.ResponseWriter, r *http.Request) {

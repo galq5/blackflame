@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  dashboardChanged, esc, formatEventTime, parsePrometheusQueries, reorderItems,
-  resolveThemeVariables, safeURL, themeOverrides,
+  dashboardChanged, esc, findIcons, formatEventTime, parsePrometheusQueries,
+  reorderItems, resolveThemeVariables, safeURL, themeOverrides,
 } from '../dist/app-helpers.js';
 
 test('esc escapes HTML metacharacters', () => {
@@ -111,4 +111,19 @@ test('dashboardChanged ignores status and discovery timestamps', () => {
   assert.equal(dashboardChanged(boot, { ...boot, config: { boards: [] } }), true);
   assert.equal(dashboardChanged(boot, { ...boot, authenticated: false }), true);
   assert.equal(dashboardChanged(boot, { ...boot, configError: 'invalid' }), true);
+});
+
+test('findIcons shows uploads and popular icons until there is a query', () => {
+  const list = {
+    uploads: ['custom-1'],
+    popular: ['plex', 'home-assistant'],
+    catalog: ['airplex', 'home-assistant', 'home-assistant-light', 'mailhog', 'my-plex', 'plex', 'plex-light'],
+  };
+  assert.deepEqual(findIcons(list, ''), { names: ['custom-1', 'plex', 'home-assistant'], total: 3 });
+  assert.deepEqual(findIcons(list, 'plex').names, ['plex', 'plex-light', 'my-plex', 'airplex']);
+  assert.deepEqual(findIcons(list, ' Home Assistant ').names, ['home-assistant', 'home-assistant-light']);
+  assert.deepEqual(findIcons(list, 'plex', 2), { names: ['plex', 'plex-light'], total: 4 });
+  assert.deepEqual(findIcons(list, 'custom').names, ['custom-1']);
+  assert.deepEqual(findIcons(list, 'nothing'), { names: [], total: 0 });
+  assert.deepEqual(findIcons(null, 'plex'), { names: [], total: 0 });
 });
