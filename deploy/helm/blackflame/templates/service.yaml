@@ -4,12 +4,25 @@ metadata:
   name: {{ include "blackflame.fullname" . }}
   labels:
     {{- include "blackflame.labels" . | nindent 4 }}
+    {{- with .Values.service.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
-  type: {{ .Values.service.type }}
+  {{- /* Every other key is a Service spec field. The chart owns ports and selector. */}}
+  {{- with omit .Values.service "annotations" "labels" "port" "nodePort" "ports" "selector" }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
   ports:
     - name: http
       port: {{ .Values.service.port }}
       targetPort: http
       protocol: TCP
+      {{- with .Values.service.nodePort }}
+      nodePort: {{ . }}
+      {{- end }}
   selector:
     {{- include "blackflame.selectorLabels" . | nindent 4 }}

@@ -100,6 +100,20 @@ helm install blackflame oci://ghcr.io/galq5/blackflame/charts/blackflame \
 Health, readiness, and metrics remain available at `/healthz`, `/readyz`, and
 `/metrics` on the container port so probes and ServiceMonitors keep working.
 
+## Service
+
+The `service` block accepts `annotations`, `labels`, `nodePort`, and any other
+Service spec field except `ports` and `selector`, which the chart sets. For
+example, to request a fixed address from Cilium LB IPAM:
+
+```yaml
+service:
+  type: LoadBalancer
+  port: 8080
+  annotations:
+    lbipam.cilium.io/ips: "192.0.2.10"
+```
+
 ## Ingress and SSE
 
 If you put the dashboard behind a reverse proxy, disable response buffering for
