@@ -23,7 +23,9 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH GOARM=${TARGETVARIANT#v} \
 
 FROM alpine:3.25.1
 
-RUN apk add --no-cache tzdata \
+# Pick up package fixes released after the base image was built.
+RUN apk upgrade --no-cache \
+    && apk add --no-cache tzdata \
     && addgroup -S -g 1000 blackflame \
     && adduser -S -D -H -u 1000 -G blackflame -h /data blackflame \
     && mkdir -p /data \
